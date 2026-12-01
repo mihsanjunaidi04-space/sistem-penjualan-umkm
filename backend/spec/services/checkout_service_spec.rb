@@ -197,49 +197,100 @@ RSpec.describe CheckoutService do
       [ customer, address, product ]
     end
 
-    results = Queue.new
-    ready = Queue.new
-    start = Queue.new
+    winner, contender = users
+    writer_has_reserved_voucher = Queue.new
+    release_writer = Queue.new
+    contender_is_busy = Queue.new
+    release_busy_handler = Queue.new
     connection_ids = Queue.new
-    threads = users.map do |customer, address|
-      Thread.new do
-        signaled_ready = false
-        begin
-          ActiveRecord::Base.connection_pool.with_connection do |connection|
-            connection_ids << connection.raw_connection.object_id
-            ready << :ready
-            signaled_ready = true
-            start.pop
-            begin
-              results << CheckoutService.call(user: customer, shipping_method_id: shipping_method.id, address_id: address.id, voucher_code: voucher_record.code)
-            rescue StandardError => error
-              results << error
-            end
+    results = Queue.new
+    winner_thread = nil
+    contender_thread = nil
+    contender_busy_started = false
+
+    allow(VoucherRedemption).to receive(:create!).and_wrap_original do |original, *args, **kwargs, &block|
+      result = original.call(*args, **kwargs, &block)
+      if Thread.current == winner_thread
+        writer_has_reserved_voucher << true
+        release_writer.pop
+      end
+      result
+    end
+
+    winner_thread = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do |connection|
+        connection_ids << [ :winner, connection.object_id, connection.raw_connection.object_id ]
+        results << [ :winner, CheckoutService.call(user: winner[0], shipping_method_id: shipping_method.id, address_id: winner[1].id, voucher_code: voucher_record.code) ]
+      end
+    rescue StandardError => error
+      results << [ :winner, error ]
+    end
+
+    Timeout.timeout(10) { writer_has_reserved_voucher.pop }
+
+    contender_thread = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do |connection|
+        connection_ids << [ :contender, connection.object_id, connection.raw_connection.object_id ]
+        raw = connection.raw_connection
+        first_busy = true
+        raw.busy_handler do |_retry_count|
+          if first_busy
+            first_busy = false
+            contender_busy_started = true
+            contender_is_busy << true
+            release_busy_handler.pop == :resume
+          else
+            true
           end
-        rescue StandardError => error
-          ready << error unless signaled_ready
-          results << error
         end
+        begin
+          results << [ :contender, CheckoutService.call(user: contender[0], shipping_method_id: shipping_method.id, address_id: contender[1].id, voucher_code: voucher_record.code) ]
+        ensure
+          raw.busy_timeout = 5_000
+        end
+      end
+    rescue StandardError => error
+      contender_is_busy << error unless contender_busy_started
+      results << [ :contender, error ]
+    end
+
+    contender_state = begin
+      Timeout.timeout(10) { contender_is_busy.pop }
+    rescue Timeout::Error
+      finished = results.pop(true) rescue nil
+      raise "Contender did not hit SQLite busy handler; state=#{contender_thread.status.inspect}, connections=#{connection_ids.size}, pool=#{ActiveRecord::Base.connection_pool.stat.inspect}, result=#{finished.inspect}"
+    end
+    raise contender_state if contender_state.is_a?(Exception)
+
+    connection_identities = 2.times.to_h do
+      role, adapter_id, raw_id = Timeout.timeout(10) { connection_ids.pop }
+      [ role, [ adapter_id, raw_id ] ]
+    end
+    expect(connection_identities.fetch(:winner)).not_to eq(connection_identities.fetch(:contender))
+    expect(voucher_record.usage_limit).to eq(1)
+
+    release_writer << true
+    raise Timeout::Error, 'winner thread did not finish' unless winner_thread.join(15)
+
+    release_busy_handler << :resume
+    raise Timeout::Error, 'contender thread did not finish' unless contender_thread.join(15)
+
+    outcomes_by_role = 2.times.to_h do
+      role, outcome = Timeout.timeout(10) { results.pop }
+      [ role, outcome ]
+    end
+    outcomes = outcomes_by_role.values
+    outcome_summary = outcomes_by_role.transform_values do |outcome|
+      if outcome.is_a?(Exception)
+        code = outcome.respond_to?(:code) ? outcome.code : 'no_code'
+        "#{outcome.class}: #{outcome.message} (#{code})"
+      else
+        outcome.class.name
       end
     end
 
-    readiness = users.length.times.map { Timeout.timeout(10) { ready.pop } }
-    readiness_error = readiness.find { |signal| signal.is_a?(Exception) }
-    raise readiness_error if readiness_error
-
-    connection_identities = users.length.times.map { Timeout.timeout(10) { connection_ids.pop } }
-    expect(connection_identities.uniq.length).to eq(users.length)
-    expect(voucher_record.usage_limit).to eq(1)
-    expect(VoucherRedemption.where(voucher: voucher_record, status: %w[reserved used]).count).to eq(0)
-
-    users.length.times { start << true }
-    threads.each do |thread|
-      raise Timeout::Error, 'checkout thread did not finish' unless thread.join(15)
-    end
-    outcomes = users.length.times.map { results.pop }
-
-    expect(outcomes.count { |outcome| outcome.is_a?(Order) }).to eq(1)
-    expect(outcomes.count { |outcome| outcome.is_a?(CheckoutService::Error) && outcome.code == 'VOUCHER_USAGE_LIMIT_REACHED' }).to eq(1)
+    expect(outcomes.count { |outcome| outcome.is_a?(Order) }).to eq(1), "Expected 1 Order, got #{outcome_summary.inspect}"
+    expect(outcomes.count { |outcome| outcome.is_a?(CheckoutService::Error) && outcome.code == 'VOUCHER_USAGE_LIMIT_REACHED' }).to eq(1), "Expected 1 VOUCHER_USAGE_LIMIT_REACHED, got #{outcome_summary.inspect}"
     expect(VoucherRedemption.where(voucher: voucher_record, status: %w[reserved used]).count).to eq(1)
     expect(Order.where(user_id: users.map { |customer, _| customer.id }).count).to eq(1)
     expect(InventoryReservation.joins(:order).where(orders: { user_id: users.map { |customer, _| customer.id } }).count).to eq(1)
@@ -257,8 +308,9 @@ RSpec.describe CheckoutService do
     expect(CartItem.where(cart_id: Cart.where(user_id: rejected_user.id))).to exist
     expect(rejected_product.reload.reserved_stock).to eq(0)
   ensure
-    users&.length&.times { start << true }
-    threads&.each do |thread|
+    release_writer << true if winner_thread&.alive?
+    release_busy_handler << :resume if contender_thread&.alive?
+    [ winner_thread, contender_thread ].compact.each do |thread|
       next unless thread.alive?
 
       unless thread.join(15)
