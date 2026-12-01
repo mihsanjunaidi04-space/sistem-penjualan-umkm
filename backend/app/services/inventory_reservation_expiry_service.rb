@@ -1,28 +1,29 @@
 class InventoryReservationExpiryService
   def self.call(now: Time.current)
-    InventoryReservation.where(status: "reserved").where("expires_at <= ?", now).find_each do |reservation|
-      release(reservation, now)
-    end
+    order_ids = InventoryReservation.where(status: "reserved").where("expires_at <= ?", now).distinct.pluck(:order_id)
+    order_ids.each { |order_id| release(order_id, now) }
   end
 
-  def self.release(reservation, now)
+  def self.release(order_id, now)
     ActiveRecord::Base.transaction do
-      reservation = InventoryReservation.lock.find(reservation.id)
-      next unless reservation.status == "reserved" && reservation.expires_at && reservation.expires_at <= now
-      order = reservation.order
-      payment = order.payment
-      next if payment&.payment_proofs&.where("uploaded_at <= ?", reservation.expires_at)&.exists?
+      order = Order.lock.find(order_id)
+      next unless order.status == "awaiting_payment"
+      reservations = order.inventory_reservations.where(status: "reserved").where("expires_at <= ?", now)
+      next unless reservations.exists?
 
-      product = Product.find(reservation.product_id)
-      available_before = product.stock_on_hand - product.reserved_stock
-      updated = Product.where(id: product.id).where("reserved_stock >= ?", reservation.quantity).update_all([ "reserved_stock = reserved_stock - ?", reservation.quantity ])
-      raise ActiveRecord::Rollback unless updated == 1
+      payment = Payment.lock.find_by(order_id: order.id)
+      next if payment && !%w[pending rejected waiting_verification expired].include?(payment.status)
+      if payment&.payment_proofs&.where(status: "submitted")&.where("uploaded_at <= ?", order.payment_deadline_at)&.exists?
+        next
+      end
 
-      product.reload
-      reservation.update!(status: "released", released_at: now)
-      InventoryMovement.create!(product: product, order: order, movement_type: "reservation_release", quantity: reservation.quantity, stock_before: available_before, stock_after: product.stock_on_hand - product.reserved_stock, reference: order.order_number, notes: "Reservasi kedaluwarsa")
+      InventoryReservationReleaseService.call!(order: order, reason: "Reservasi kedaluwarsa", now: now)
       payment&.update!(status: "expired")
       order.update!(status: "cancelled", cancelled_at: now)
+      NotificationEventService.call!(event_type: "payment_expired", source: payment) if payment
     end
+  rescue InventoryReservationReleaseService::Error => error
+    Rails.logger.error({ event: "reservation.expiry_failed", order_id: order_id, error: error.code }.to_json)
+    nil
   end
 end

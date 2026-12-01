@@ -9,5 +9,5 @@ export const checkoutService = {
   clear: async (): Promise<CartResponse> => (await api.delete('/cart/items')) as unknown as CartResponse,
   getAddresses: async (): Promise<AddressResponse> => (await api.get('/customer/addresses')) as unknown as AddressResponse,
   getShippingMethods: async (): Promise<ShippingMethodResponse> => (await api.get('/shipping-methods')) as unknown as ShippingMethodResponse,
-  checkout: async (addressId: number, shippingMethodId: number, notes: string, idempotencyKey: string): Promise<CheckoutResponse> => (await api.post('/checkout', { address_id: addressId, shipping_method_id: shippingMethodId, customer_notes: notes }, { headers: { 'Idempotency-Key': idempotencyKey } })) as unknown as CheckoutResponse,
+  checkout: async (addressId: number, shippingMethodId: number, notes: string, idempotencyKey: string, voucherCode?: string): Promise<CheckoutResponse> => (await api.post('/checkout', { address_id: addressId, shipping_method_id: shippingMethodId, customer_notes: notes, ...(voucherCode ? { voucher_code: voucherCode } : {}) }, { headers: { 'Idempotency-Key': idempotencyKey } })) as unknown as CheckoutResponse,
 }

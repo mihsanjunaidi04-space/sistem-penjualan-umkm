@@ -10,8 +10,16 @@ class CheckoutController < ApplicationController
     key = request.headers["Idempotency-Key"].to_s.strip
     return render_error(:bad_request, "IDEMPOTENCY_KEY_REQUIRED", "Header Idempotency-Key wajib diisi.") if key.blank? || key.length > 180
 
+    raw_voucher_code = params[:voucher_code]
+    if !raw_voucher_code.nil? && !raw_voucher_code.is_a?(String)
+      return render_error(:bad_request, "INVALID_REQUEST", "Field voucher_code harus berupa string.")
+    end
+
+    voucher_code = Voucher.normalize_code(raw_voucher_code)
     checkout_parameters = checkout_params
-    request_hash = Digest::SHA256.hexdigest(JSON.generate(checkout_parameters.to_h.sort.to_h))
+    fingerprint_parameters = checkout_parameters.to_h
+    fingerprint_parameters["voucher_code"] = voucher_code if voucher_code.present?
+    request_hash = Digest::SHA256.hexdigest(JSON.generate(fingerprint_parameters.sort.to_h))
     outcome = nil
     begin
       ActiveRecord::Base.transaction do
@@ -25,7 +33,8 @@ class CheckoutController < ApplicationController
             user: current_user,
             shipping_method_id: checkout_parameters[:shipping_method_id],
             address_id: checkout_parameters[:address_id],
-            customer_notes: checkout_parameters[:customer_notes]
+            customer_notes: checkout_parameters[:customer_notes],
+            voucher_code: voucher_code
           )
           body = { success: true, data: { order: serialize_order(order) }, message: "Checkout berhasil." }
           idempotency.update!(response_status: 201, response_body: JSON.generate(body), resource_type: "Order", resource_id: order.id.to_s)
@@ -98,6 +107,6 @@ class CheckoutController < ApplicationController
   end
 
   def serialize_order(order)
-    { id: order.id, order_number: order.order_number, status: order.status, subtotal: order.subtotal, shipping_cost: order.shipping_cost, total_amount: order.total_amount, payment_deadline_at: order.payment_deadline_at.iso8601, shipping_method: { id: order.shipping_method.id, name: order.shipping_method.name, cost: order.shipping_method.cost }, items: order.order_items.map { |item| { id: item.id, product_name: item.product_name_snapshot, sku: item.sku_snapshot, unit_price: item.unit_price, quantity: item.quantity, subtotal: item.subtotal } } }
+    { id: order.id, order_number: order.order_number, status: order.status, subtotal: order.subtotal, discount_amount: order.discount_amount, voucher_code: order.voucher_code_snapshot, shipping_cost: order.shipping_cost, total_amount: order.total_amount, payment_deadline_at: order.payment_deadline_at.iso8601, shipping_method: { id: order.shipping_method.id, name: order.shipping_method.name, cost: order.shipping_method.cost }, items: order.order_items.map { |item| { id: item.id, product_name: item.product_name_snapshot, sku: item.sku_snapshot, unit_price: item.unit_price, quantity: item.quantity, subtotal: item.subtotal } } }
   end
 end

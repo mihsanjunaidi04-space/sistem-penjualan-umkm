@@ -33,7 +33,11 @@ class CancellationService
       raise Error.new("INVALID_CANCELLATION_STATE", "Permintaan pembatalan tidak lagi menunggu keputusan.") unless cancellation.status == "pending"
       raise Error.new("CANCELLATION_NOT_ALLOWED", "Pesanan tidak lagi dapat dibatalkan.") unless order.status == "awaiting_payment" && payment && ELIGIBLE_PAYMENT_STATES.include?(payment.status)
 
-      release_reservations!(order, admin)
+      begin
+        InventoryReservationReleaseService.call!(order: order, reason: "Reservasi dilepas karena pembatalan disetujui", actor: admin)
+      rescue InventoryReservationReleaseService::Error => error
+        raise Error.new(error.code, error.message)
+      end
       now = Time.current
       cancellation.update!(status: "approved", reviewed_by: admin, reviewed_at: now)
       order.update!(status: "cancelled", cancelled_at: now)
@@ -42,6 +46,7 @@ class CancellationService
         payment.payment_proofs.where(status: "submitted").update_all(status: "rejected", reviewed_at: now, updated_at: now)
       end
       AuditLog.create!(user: admin, action: "cancellation_approved", resource_type: "CancellationRequest", resource_id: cancellation.id.to_s, ip_address: request.remote_ip, user_agent: request.user_agent, metadata: { order_id: order.id }.to_json)
+      NotificationEventService.call!(event_type: "order_cancelled", source: cancellation)
       cancellation
     end
   end
@@ -57,21 +62,6 @@ class CancellationService
       cancellation.update!(status: "rejected", reviewed_by: admin, reviewed_at: now, admin_note: note.to_s.strip.truncate(2_000))
       AuditLog.create!(user: admin, action: "cancellation_rejected", resource_type: "CancellationRequest", resource_id: cancellation.id.to_s, ip_address: request.remote_ip, user_agent: request.user_agent, metadata: { order_id: order.id }.to_json)
       cancellation
-    end
-  end
-
-  def self.release_reservations!(order, admin)
-    reservations = order.inventory_reservations.lock.where(status: "reserved").order(:product_id).to_a
-    products = Product.lock.where(id: reservations.map(&:product_id)).index_by(&:id)
-    now = Time.current
-    reservations.each do |reservation|
-      product = products[reservation.product_id]
-      raise Error.new("RESERVATION_INVALID", "Reservasi stok tidak konsisten.") unless product && product.reserved_stock >= reservation.quantity
-      before = product.stock_on_hand - product.reserved_stock
-      Product.where(id: product.id).update_all([ "reserved_stock = reserved_stock - ?, updated_at = ?", reservation.quantity, now ])
-      product.reload
-      reservation.update!(status: "released", released_at: now)
-      InventoryMovement.create!(product: product, order: order, movement_type: "reservation_release", quantity: reservation.quantity, stock_before: before, stock_after: product.stock_on_hand - product.reserved_stock, reference: order.order_number, notes: "Reservasi dilepas karena pembatalan disetujui", created_by: admin)
     end
   end
 end

@@ -15,10 +15,6 @@ RSpec.describe 'Admin seed', type: :service do
   end
 
   describe 'without credentials' do
-    before do
-      User.where(email: 'admin@example.com').delete_all
-    end
-
     it 'does not create an admin user' do
       expect {
         load Rails.root.join('db/seeds.rb')
@@ -26,8 +22,9 @@ RSpec.describe 'Admin seed', type: :service do
     end
 
     it 'does not create any admin user' do
+      admin_ids_before = User.where(role: 'admin').pluck(:id)
       load Rails.root.join('db/seeds.rb')
-      expect(User.where(role: 'admin')).to be_empty
+      expect(User.where(role: 'admin').pluck(:id)).to match_array(admin_ids_before)
     end
   end
 

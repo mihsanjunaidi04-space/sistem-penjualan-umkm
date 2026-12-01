@@ -14,10 +14,48 @@ RSpec.describe AdminProductUpdateService do
     allow(InventoryMovement).to receive(:create!).and_raise(ActiveRecord::StatementInvalid, 'movement insert failed')
 
     expect {
-      described_class.call(product:, attributes: { stock_on_hand: 8 }, admin:)
+      described_class.call(product:, attributes: { stock_on_hand: 8, expected_stock_on_hand: 5, stock_change_reason: "  Audit failure test  " }, admin:)
     }.to raise_error(ActiveRecord::StatementInvalid, 'movement insert failed')
 
     expect(product.reload).to have_attributes(stock_on_hand: 5, reserved_stock: 1)
+    expect(product.inventory_movements).to be_empty
+  end
+
+  it 'rejects a stale expected stock value without changing product or movement history' do
+    product, admin = product_and_admin
+
+    expect {
+      described_class.call(product:, attributes: { name: "Must not persist", stock_on_hand: 8, expected_stock_on_hand: 4, stock_change_reason: "Correction" }, admin:)
+    }.to raise_error(AdminProductUpdateService::StockConflict)
+
+    expect(product.reload).to have_attributes(name: "Product #{product.sku.delete_prefix('ST-')}", stock_on_hand: 5, reserved_stock: 1)
+    expect(product.inventory_movements).to be_empty
+  end
+
+  it 'does not require a stock reason for non-stock updates or unchanged stock' do
+    product, admin = product_and_admin
+
+    described_class.call(product:, attributes: { name: "Renamed" }, admin:)
+    described_class.call(product:, attributes: { stock_on_hand: "5", expected_stock_on_hand: "5" }, admin:)
+
+    expect(product.reload.name).to eq("Renamed")
+    expect(product.inventory_movements).to be_empty
+  end
+
+  it 'requires a valid expected stock and a nonblank reason for actual stock changes' do
+    product, admin = product_and_admin
+
+    [
+      { stock_on_hand: 8, stock_change_reason: "Correction" },
+      { stock_on_hand: "5.5", expected_stock_on_hand: 5, stock_change_reason: "Correction" },
+      { stock_on_hand: 8, expected_stock_on_hand: 5, stock_change_reason: "  " }
+    ].each do |attributes|
+      expect {
+        described_class.call(product:, attributes:, admin:)
+      }.to raise_error(AdminProductUpdateService::InvalidStockRequest)
+    end
+
+    expect(product.reload.stock_on_hand).to eq(5)
     expect(product.inventory_movements).to be_empty
   end
 
@@ -41,7 +79,7 @@ RSpec.describe AdminProductUpdateService do
           ready << true
           start.pop
           result = begin
-            described_class.call(product: Product.find(product.id), attributes: { stock_on_hand: 0 }, admin:)
+            described_class.call(product: Product.find(product.id), attributes: { stock_on_hand: 0, expected_stock_on_hand: 1, stock_change_reason: "Concurrent admin correction" }, admin:)
           rescue StandardError => error
             error
           end

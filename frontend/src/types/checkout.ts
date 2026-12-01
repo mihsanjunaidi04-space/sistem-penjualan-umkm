@@ -12,5 +12,5 @@ export interface AddressResponse { success: boolean; data: { addresses: Address[
 export interface ShippingMethod { id: number; name: string; description: string | null; estimated_days: number; cost: number }
 export interface ShippingMethodResponse { success: boolean; data: { shipping_methods: ShippingMethod[] }; message: string }
 export interface OrderItem { product_name: string; sku: string; unit_price: number; quantity: number; subtotal: number }
-export interface CheckoutOrder { id: number; order_number: string; status: string; subtotal: number; shipping_cost: number; total_amount: number; payment_deadline_at: string; shipping_method: { id: number; name: string; cost: number }; items: OrderItem[] }
+export interface CheckoutOrder { id: number; order_number: string; status: string; subtotal: number; discount_amount: number; voucher_code: string | null; shipping_cost: number; total_amount: number; payment_deadline_at: string; shipping_method: { id: number; name: string; cost: number }; items: OrderItem[] }
 export interface CheckoutResponse { success: boolean; data: { order: CheckoutOrder }; message: string }

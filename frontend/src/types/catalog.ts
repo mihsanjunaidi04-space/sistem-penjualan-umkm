@@ -20,6 +20,7 @@ export interface CategoryListResponse { success: boolean; data: { categories: Ca
 export interface ProductDetailResponse { success: boolean; data: { product: Product }; message: string }
 export interface CategoryDetailResponse { success: boolean; data: { category: Category; products: Product[] }; message: string }
 export interface CategoryPayload { name: string; slug?: string; description: string; is_active: boolean }
-export interface ProductPayload { category_id: number; name: string; slug?: string; sku: string; description: string; price: number; stock_on_hand: number; reserved_stock: number; is_active: boolean }
+export interface ProductPayload { category_id: number; name: string; slug?: string; sku: string; description: string; price: number; stock_on_hand: number; is_active: boolean }
+export interface ProductUpdatePayload extends Partial<ProductPayload> { expected_stock_on_hand?: number; stock_change_reason?: string }
 export interface AdminCategoryResponse { success: boolean; data: { category: Category }; message: string }
 export interface AdminProductResponse { success: boolean; data: { product: Product }; message: string }

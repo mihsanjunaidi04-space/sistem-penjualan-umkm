@@ -14,23 +14,24 @@ class CheckoutService
     end
   end
 
-  def self.call(user:, shipping_method_id:, address_id:, customer_notes: nil)
-    new(user:, shipping_method_id:, address_id:, customer_notes:).call
+  def self.call(user:, shipping_method_id:, address_id:, customer_notes: nil, voucher_code: nil)
+    new(user:, shipping_method_id:, address_id:, customer_notes:, voucher_code:).call
   end
 
-  def initialize(user:, shipping_method_id:, address_id:, customer_notes:)
+  def initialize(user:, shipping_method_id:, address_id:, customer_notes:, voucher_code:)
     @user = user
     @shipping_method_id = shipping_method_id
     @address_id = address_id
     @customer_notes = customer_notes
+    @voucher_code = Voucher.normalize_code(voucher_code)
   end
 
   def call
-    address = @user.addresses.find_by(id: @address_id)
-    raise Error.new("ADDRESS_NOT_FOUND", "Alamat pengiriman tidak ditemukan.") unless address
-
     order = nil
     ActiveRecord::Base.transaction do
+      address = @user.addresses.find_by(id: @address_id)
+      raise Error.new("ADDRESS_NOT_FOUND", "Alamat pengiriman tidak ditemukan.") unless address
+
       shipping_method = ShippingMethod.find_by(id: @shipping_method_id, is_active: true)
       raise Error.new("SHIPPING_METHOD_INVALID", "Metode pengiriman tidak tersedia.") unless shipping_method
 
@@ -40,6 +41,7 @@ class CheckoutService
       items = cart.cart_items.order(:product_id).to_a
       snapshots = reserve_products(items)
       subtotal = snapshots.sum { |snapshot| snapshot[:subtotal] }
+      voucher, discount_amount = validate_voucher(subtotal)
       shipping_cost = shipping_method.cost
       now = Time.current
 
@@ -49,9 +51,10 @@ class CheckoutService
         shipping_method: shipping_method,
         status: "awaiting_payment",
         subtotal: subtotal,
-        discount_amount: 0,
+        discount_amount: discount_amount,
         shipping_cost: shipping_cost,
-        total_amount: subtotal + shipping_cost,
+        total_amount: subtotal - discount_amount + shipping_cost,
+        voucher_code_snapshot: voucher&.code,
         recipient_name_snapshot: address.recipient_name,
         recipient_phone_snapshot: address.phone,
         shipping_address_snapshot: address_snapshot(address),
@@ -65,13 +68,34 @@ class CheckoutService
         InventoryMovement.create!(product: snapshot[:product], order: order, movement_type: "reservation", quantity: snapshot[:quantity], stock_before: snapshot[:available_before], stock_after: snapshot[:available_after], reference: order.order_number, notes: "Reservasi saat checkout", created_by: @user)
       end
 
+      if voucher
+        VoucherRedemption.create!(
+          voucher: voucher,
+          user: @user,
+          order: order,
+          status: "reserved",
+          reserved_at: now
+        )
+      end
+
       Payment.create!(order: order, payment_method: "manual_transfer", amount: order.total_amount, status: "pending")
+      NotificationEventService.call!(event_type: "order_created", source: order)
       CartItem.where(cart_id: cart.id).delete_all
     end
     order
   end
 
   private
+
+  def validate_voucher(subtotal)
+    return [ nil, 0 ] if @voucher_code.blank?
+
+    voucher = Voucher.find_by(code: @voucher_code)
+    result = VoucherEligibilityService.call(voucher:, user: @user, subtotal: subtotal)
+    raise Error.new(result.code, result.message) unless result.valid?
+
+    [ result.voucher, result.discount_amount ]
+  end
 
   def reserve_products(items)
     items.map do |item|

@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_24_000001) do
+ActiveRecord::Schema[8.1].define(version: 2026_11_28_090000) do
   create_table "addresses", force: :cascade do |t|
     t.bigint "user_id", null: false
     t.string "recipient_name", limit: 150, null: false
@@ -174,7 +174,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_24_000001) do
     t.datetime "read_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "event_key", limit: 180, null: false
     t.index ["read_at"], name: "index_notifications_on_read_at"
+    t.index ["user_id", "event_key"], name: "index_notifications_on_user_id_and_event_key", unique: true
     t.index ["user_id"], name: "index_notifications_on_user_id"
   end
 
@@ -422,7 +424,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_24_000001) do
   create_table "voucher_redemptions", force: :cascade do |t|
     t.bigint "voucher_id", null: false
     t.bigint "user_id", null: false
-    t.bigint "order_id"
+    t.bigint "order_id", null: false
     t.string "status", limit: 20, default: "reserved", null: false
     t.datetime "reserved_at"
     t.datetime "used_at"

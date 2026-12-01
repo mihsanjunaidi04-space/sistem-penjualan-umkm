@@ -128,15 +128,24 @@ M9 is part of completing the MVP and follows the core order, payment, cancellati
 
 ### M10 — Advanced features
 Implementasikan bertahap:
-- Advanced inventory.
-- Voucher.
-- Wishlist.
-- Reviews.
-- Notifications.
-- Advanced analytics.
-- Advanced report export improvements.
+- Advanced inventory **Implemented (M10 Advanced Inventory)**: alasan wajib untuk perubahan stok fisik admin, stale-write precondition, admin-only read-only inventory movement history dengan filter/pagination, dan halaman Riwayat Stok tersedia. Reservation/checkout lifecycle yang sudah ada dipertahankan. Form stok, pemuatan/filter/pagination riwayat, error state, dan penanganan request usang memiliki test perilaku frontend.
+- Voucher M10-03A (Admin CRUD dan customer preview) serta M10-03B (integrasi checkout) telah **Implemented**. Checkout melakukan validasi otoritatif, perhitungan diskon dan kuota dalam transaksi, menyimpan snapshot order, dan mengelola redemption `reserved` → `used`/`released` pada lifecycle pembayaran.
+- Wishlist **Implemented (M10)**: customer dapat membaca, menambahkan, dan menghapus item pada wishlist tunggal miliknya; produk duplikat idempotent, item produk inactive tetap dapat dihapus, serta tidak ada reservasi stok.
+- Reviews **Implemented (M10 Reviews)**: customer dapat melihat item pembelian eligible, membuat satu review per order item dan mengedit review visible miliknya; public product reviews memakai aggregate/pagination; admin dapat moderasi visibilitas dengan alasan dan AuditLog atomik. Pembuatan dibatasi 5 per customer per jam.
+- Notifications backend **Implemented (M10 Notifications backend)**: tujuh event in-app customer-only, persisted event-key deduplication, transaksi atomic dengan business transitions, dan API list/read-one/read-all. UI customer, admin inbox, kanal eksternal, job, dan scheduler tetap belum tersedia.
+- Advanced Analytics backend `GET /admin/reports/analytics` — **CLOSED — PASS WITH NOTES**: membandingkan totals report Sales, Orders, Products serta menyajikan series current/previous terpisah berdasarkan kalender WITA, `ReportingPeriod`, bucket dan definisi metrik M9. Delta absolut tidak dibulatkan; persentase dibatasi enam angka desimal dan null jika pembanding nol/negatif. Tidak ada delta bucket, per-produk, inventory snapshot, definisi finansial baru, atau rekonstruksi histori status. Snapshot konsisten lintas query belum dijamin karena transaksi SQLite default akan mengambil writer lock; keterbatasan dicatat di API_DOCUMENTATION.
+- Integrasi UI admin dashboard/laporan — **Implemented (frontend M10)**: dashboard terhubung ke data M9 (`GET /admin/reports/dashboard`), halaman `AdminReportsPage` menampilkan analitik perbandingan (`GET /admin/reports/analytics`), periode current/previous, metrik Sales/Orders/Products, series terpisah, serta loading/empty/error/401/403/validasi periode WITA. Tidak ada UI analitik customer; authorization backend tetap wajib.
+- Advanced Report Export — **Implemented (frontend M10)**: integrasi UI untuk CSV Sales, Orders, dan Products yang sudah tersedia melalui M9, mempertahankan service laporan, periode, allowlist, batas 10.000 baris, penanganan error Blob JSON, BOM UTF-8 dan perlindungan formula. XLSX/PDF, async/background, batas lebih tinggi, tanpa periode, serta Payments/Inventory export tidak termasuk tanpa keputusan terpisah. Payments Report tetap Deferred.
 
 **Gate:** setiap fitur memiliki PRD/API/schema/UI/test yang konsisten.
+
+Notifications backend gate terpenuhi pada M10 Notifications backend: auth/ownership, read-one/read-all, unread count, pagination, tujuh event, rollback, deduplikasi dan SQLite concurrency telah diimplementasikan serta diuji. UI customer masih memiliki gate tersendiri: loading/empty/error/retry, badge, read state, dan navigasi order ownership-protected.
+
+Gate voucher: validasi fixed/percentage, minimum subtotal sebelum diskon (tanpa ongkir), pembulatan persentase ke bawah, kuota global/per-user dengan nilai nol berarti tanpa batas, kode trim+uppercase, satu voucher per order, serta periode mulai inklusif/kedaluwarsa eksklusif. Kuota menghitung `reserved` + `used` dan mengecualikan `released`; pemeriksaan kuota dan penyimpanan redemption harus aman terhadap checkout bersamaan pada SQLite single-writer. Approval mengubah redemption menjadi `used`; expiry atau pembatalan yang disetujui sebelum approval melepasnya; refund setelah `used` tidak memulihkan kuota.
+
+Status payment proof deadline lifecycle backend: **Implemented (M10-02A)**. Batas 12 jam adalah tenggat upload customer, bukan SLA pemeriksaan admin. Bukti tepat waktu mempertahankan reservasi selama pemeriksaan dan boleh disetujui setelah tenggat jika state payment/order masih memenuhi syarat. Rejection sebelum tenggat hanya mengizinkan upload ulang sampai batas awal; rejection setelah tenggat mengubah proof menjadi `rejected`, payment menjadi `expired`, order menjadi `cancelled`, serta melepas reservasi stok dan redemption `reserved` bila ada. PaymentVerificationEvent dan AuditLog berada dalam transaksi rejection yang sama; kegagalan pencatatannya membatalkan transisi database. Bukti yang belum diperiksa tidak otomatis ditolak atau dilepas. Payment `paid` tidak kembali menjadi `rejected`/`expired`. Approval, rejection, expiry, dan cancellation memeriksa state terkini dan diserialisasi dengan transaksi yang didukung adapter SQLite, tanpa mengandalkan row-level lock.
+
+Pengujian mencakup empat interleaving: approval-vs-expiry, approval-vs-rejection, rejection-vs-expiry, dan cancellation-vs-approval. Risiko yang masih terbuka: file bukti dapat menjadi file privat yatim jika transaksi database rollback setelah penulisan filesystem; SQLite lock yang melewati busy timeout 5 detik dapat menggagalkan request/job dan belum ada retry generik; test belum mencakup seluruh kemungkinan lock failure atau memeriksa jumlah AuditLog pada setiap interleaving. Risiko ini tidak mengubah status implementasi lifecycle, tetapi tetap perlu ditangani/dipantau.
 
 ### M11 — Integration and acceptance
 - End-to-end customer flow.

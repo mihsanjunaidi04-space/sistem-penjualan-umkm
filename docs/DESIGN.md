@@ -68,8 +68,9 @@ Gunakan hanya untuk area promosi/hero yang memang memerlukan penekanan. Jangan m
 - Profil dan alamat.
 - Pesanan dan detail pesanan.
 - Pembayaran.
-- Wishlist.
-- Notifikasi.
+- Wishlist melalui `/customer/wishlist` dengan loading, empty, error/unauthorized, daftar produk katalog terkini, indikator unavailable, dan aksi hapus.
+- Reviews customer: halaman `/customer/reviews` menampilkan item eligible, review sendiri, form rating 1–5 dan komentar opsional; halaman produk menampilkan rating aggregate dan review publik anonim dengan pagination. Loading, empty, error, dan success state tersedia; komentar dirender sebagai teks biasa.
+- Notification center customer dengan badge unread, daftar berurutan terbaru, filter semua/read/unread, penanda read satu/satu atau semua, serta navigasi internal ke order terkait. Sediakan loading, empty, error/retry, dan state unauthorized. Muat ulang saat halaman/aksi relevan berubah; jangan melakukan polling berlebihan.
 
 ### AdminLayout
 - Sidebar.
@@ -83,8 +84,10 @@ Gunakan hanya untuk area promosi/hero yang memang memerlukan penekanan. Jangan m
 - Stok.
 - Voucher.
 - Ulasan.
-- Notifikasi.
-- Laporan.
+- Tidak ada inbox admin global untuk notifikasi customer pada MVP.
+- Laporan: hubungkan dashboard ke agregat backend M9, bukan angka contoh statis; sediakan tampilan admin untuk laporan yang tersedia dan akses ekspor CSV yang didukung.
+- Advanced Analytics UI (Implemented — M10): filter periode WITA dan perbandingan dengan periode kalender sebelumnya berdurasi sama; tampilkan nilai berjalan/pembanding, delta absolut, serta delta persentase atau keterangan tidak tersedia bila pembanding nol/negatif. Gunakan bucket dan definisi metrik M9.
+- Report UI dan ekspor menampilkan loading, empty, error, dan validasi tanggal. Ekspor UI tetap memakai CSV Sales/Orders/Products yang ada; jangan menampilkan seolah XLSX/PDF, Payments/Inventory export, atau analitik customer tersedia.
 - Pengaturan.
 
 ## 4. Halaman
@@ -108,8 +111,9 @@ Gunakan hanya untuk area promosi/hero yang memang memerlukan penekanan. Jangan m
 - Payment instructions and proof upload.
 - Cancellation request.
 - Shipment status.
-- Wishlist.
-- Notifications.
+- Wishlist: customer dapat menambahkan produk dari katalog/detail, melihat harga/stok terkini, dan menghapus item sendiri. Tampilkan unavailable untuk produk inactive; jangan menyiratkan reservasi atau jaminan stok.
+- Reviews: customer mengelola review dari `/customer/reviews`; halaman detail produk menampilkan review publik. Admin memoderasi visibility di `/admin/reviews` dan wajib mengisi alasan. Tidak tersedia hapus review.
+- Notifications customer: halaman/area in-app sesuai CustomerLayout; hanya menampilkan notifikasi milik current user. Tidak ada penghapusan, pengembalian status unread, atau inbox admin global. Backend API/event delivery **Implemented (M10 Notifications backend)**; UI belum tersedia dan tetap Planned.
 - Reviews.
 
 ### Admin
@@ -125,8 +129,9 @@ Gunakan hanya untuk area promosi/hero yang memang memerlukan penekanan. Jangan m
 - Inventory and movements.
 - Voucher management.
 - Review moderation.
-- Notifications.
+- Tidak ada inbox admin global untuk notifikasi customer pada MVP.
 - Reports and exports.
+- Dashboard, report pages, perbandingan Advanced Analytics, dan integrasi UI CSV adalah scope admin **Implemented (M10)**; tidak ada route frontend baru yang ditetapkan oleh dokumen desain ini. Data tetap berasal dari API backend admin dan akses harus ditolak oleh backend untuk role lain.
 - Store settings.
 
 ## 5. Status presentation
@@ -169,6 +174,12 @@ Frontend hanya menampilkan status dari backend; frontend tidak menentukan transi
 - Alasan wajib untuk penolakan/penyesuaian stok bila relevan.
 - Riwayat aktivitas dan status jelas.
 - Hindari tombol yang memungkinkan transisi ilegal.
+
+#### Riwayat Stok
+- Navigasi admin menyediakan halaman **Riwayat Stok** dengan tabel movement, pagination, filter produk/tipe/tanggal, serta state loading, empty, error, dan unauthorized.
+- Tampilkan waktu dalam WITA. Bedakan label stok fisik masuk/keluar dari reservasi, pelepasan reservasi, dan konversi reservasi.
+- Form edit produk mengirim stok yang dilihat admin sebagai `expected_stock_on_hand`. Alasan hanya diminta ketika stok fisik berubah; konflik stale tidak di-retry otomatis dan meminta admin memuat ulang data.
+- Label katalog membedakan stok fisik, reservasi, dan stok tersedia.
 
 ## 7. Frontend architecture
 

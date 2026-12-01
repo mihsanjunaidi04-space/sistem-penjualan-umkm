@@ -13,6 +13,10 @@ RSpec.describe CheckoutService do
     [ user, product, shipping_method, address ]
   end
 
+  def voucher(attributes = {})
+    Voucher.create!({ code: "CONCURRENT#{SecureRandom.hex(3)}", discount_type: 'fixed', discount_value: 1_000, usage_limit: 1, is_active: true }.merge(attributes))
+  end
+
   def checkout_with_admin_shipping_update(user:, address:, shipping_method:, attributes:)
     admin_lock_acquired = Queue.new
     checkout_busy = Queue.new
@@ -125,7 +129,11 @@ RSpec.describe CheckoutService do
     return unless user && product && shipping_method
 
     order_ids = Order.where(user_id: user.id).pluck(:id)
+    Notification.where(user_id: user.id).delete_all
+    VoucherRedemption.where(order_id: order_ids).delete_all
+    IdempotencyKey.where(user_id: user.id).delete_all
     InventoryMovement.where(order_id: order_ids).delete_all
+    InventoryMovement.where(product_id: product.id).delete_all
     InventoryReservation.where(order_id: order_ids).delete_all
     OrderItem.where(order_id: order_ids).delete_all
     Payment.where(order_id: order_ids).delete_all
@@ -172,5 +180,111 @@ RSpec.describe CheckoutService do
     expect(product.reload.reserved_stock).to eq(1)
   ensure
     threads&.each(&:join)
+  end
+
+  uses_transaction 'allows only one concurrent checkout to claim the last global voucher use'
+  it 'allows only one concurrent checkout to claim the last global voucher use' do
+    suffix = SecureRandom.hex(5)
+    category = Category.create!(name: "Voucher Concurrency #{suffix}", slug: "voucher-concurrency-#{suffix}")
+    shipping_method = ShippingMethod.create!(name: "Voucher Concurrent Shipping #{suffix}", estimated_days: 1, cost: 0, is_active: true)
+    voucher_record = voucher
+    users = 2.times.map do |index|
+      customer = User.create!(name: "Voucher Concurrent User #{suffix}-#{index}", email: "voucher-concurrent-#{suffix}-#{index}@example.com", password: 'password123', role: 'customer')
+      address = Address.create!(user: customer, recipient_name: 'Recipient', phone: '08123456789', address_line: 'Concurrent', province: 'Jawa Barat', city: 'Bandung', district: 'Coblong', postal_code: '40132')
+      product = Product.create!(category:, name: "Voucher Product #{suffix}-#{index}", slug: "voucher-product-#{suffix}-#{index}", sku: "VC-#{suffix}-#{index}", price: 10_000, stock_on_hand: 2, reserved_stock: 0, is_active: true)
+      cart = Cart.create!(user: customer)
+      CartItem.create!(cart:, product:, quantity: 1)
+      [ customer, address, product ]
+    end
+
+    results = Queue.new
+    ready = Queue.new
+    start = Queue.new
+    connection_ids = Queue.new
+    threads = users.map do |customer, address|
+      Thread.new do
+        signaled_ready = false
+        begin
+          ActiveRecord::Base.connection_pool.with_connection do |connection|
+            connection_ids << connection.raw_connection.object_id
+            ready << :ready
+            signaled_ready = true
+            start.pop
+            begin
+              results << CheckoutService.call(user: customer, shipping_method_id: shipping_method.id, address_id: address.id, voucher_code: voucher_record.code)
+            rescue StandardError => error
+              results << error
+            end
+          end
+        rescue StandardError => error
+          ready << error unless signaled_ready
+          results << error
+        end
+      end
+    end
+
+    readiness = users.length.times.map { Timeout.timeout(10) { ready.pop } }
+    readiness_error = readiness.find { |signal| signal.is_a?(Exception) }
+    raise readiness_error if readiness_error
+
+    connection_identities = users.length.times.map { Timeout.timeout(10) { connection_ids.pop } }
+    expect(connection_identities.uniq.length).to eq(users.length)
+    expect(voucher_record.usage_limit).to eq(1)
+    expect(VoucherRedemption.where(voucher: voucher_record, status: %w[reserved used]).count).to eq(0)
+
+    users.length.times { start << true }
+    threads.each do |thread|
+      raise Timeout::Error, 'checkout thread did not finish' unless thread.join(15)
+    end
+    outcomes = users.length.times.map { results.pop }
+
+    expect(outcomes.count { |outcome| outcome.is_a?(Order) }).to eq(1)
+    expect(outcomes.count { |outcome| outcome.is_a?(CheckoutService::Error) && outcome.code == 'VOUCHER_USAGE_LIMIT_REACHED' }).to eq(1)
+    expect(VoucherRedemption.where(voucher: voucher_record, status: %w[reserved used]).count).to eq(1)
+    expect(Order.where(user_id: users.map { |customer, _| customer.id }).count).to eq(1)
+    expect(InventoryReservation.joins(:order).where(orders: { user_id: users.map { |customer, _| customer.id } }).count).to eq(1)
+    expect(voucher_record.voucher_redemptions.sole.order.user_id).to eq(outcomes.find { |outcome| outcome.is_a?(Order) }.user_id)
+
+    rejected_user, = users.find do |customer, _address|
+      outcomes.none? { |outcome| outcome.is_a?(Order) && outcome.user_id == customer.id }
+    end
+    rejected_product = users.find { |customer, _address, _product| customer.id == rejected_user.id }.last
+    expect(Payment.joins(:order).where(orders: { user_id: rejected_user.id })).to be_empty
+    expect(OrderItem.joins(:order).where(orders: { user_id: rejected_user.id })).to be_empty
+    expect(InventoryReservation.joins(:order).where(orders: { user_id: rejected_user.id })).to be_empty
+    expect(InventoryMovement.where(product_id: rejected_product.id)).to be_empty
+    expect(IdempotencyKey.where(user_id: rejected_user.id)).to be_empty
+    expect(CartItem.where(cart_id: Cart.where(user_id: rejected_user.id))).to exist
+    expect(rejected_product.reload.reserved_stock).to eq(0)
+  ensure
+    users&.length&.times { start << true }
+    threads&.each do |thread|
+      next unless thread.alive?
+
+      unless thread.join(15)
+        thread.kill
+        thread.join
+      end
+    end
+    if users && category && shipping_method && voucher_record
+      user_ids = users.map { |customer, _address| customer.id }
+      order_ids = Order.where(user_id: user_ids).pluck(:id)
+      Notification.where(user_id: user_ids).delete_all
+      VoucherRedemption.where(order_id: order_ids).delete_all
+      IdempotencyKey.where(user_id: user_ids).delete_all
+      InventoryMovement.where(product_id: Product.where(category_id: category.id).select(:id)).delete_all
+      InventoryReservation.where(order_id: order_ids).delete_all
+      OrderItem.where(order_id: order_ids).delete_all
+      Payment.where(order_id: order_ids).delete_all
+      Order.where(id: order_ids).delete_all
+      CartItem.where(cart_id: Cart.where(user_id: user_ids).select(:id)).delete_all
+      Cart.where(user_id: user_ids).delete_all
+      Address.where(user_id: user_ids).delete_all
+      Product.where(category_id: category.id).delete_all
+      Voucher.where(id: voucher_record.id).delete_all
+      ShippingMethod.where(id: shipping_method.id).delete_all
+      Category.where(id: category.id).delete_all
+      User.where(id: user_ids).delete_all
+    end
   end
 end

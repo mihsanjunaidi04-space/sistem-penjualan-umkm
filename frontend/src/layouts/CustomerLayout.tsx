@@ -12,6 +12,8 @@ export function CustomerLayout() {
           <NavLink to="/customer">Dashboard</NavLink>
           <NavLink to="/customer/cart">Keranjang</NavLink>
           <NavLink to="/customer/orders">Pesanan</NavLink>
+          <NavLink to="/customer/wishlist">Wishlist</NavLink>
+          <NavLink to="/customer/reviews">Ulasan saya</NavLink>
           <NavLink to="/customer">Alamat</NavLink>
           <NavLink to="/customer">Pembayaran</NavLink>
           <NavLink to="/">Kembali ke publik</NavLink>

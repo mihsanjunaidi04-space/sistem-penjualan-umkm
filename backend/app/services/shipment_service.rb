@@ -31,6 +31,7 @@ class ShipmentService
       shipment.update!(status: "shipped", tracking_number: tracking_number.to_s.strip.truncate(120), shipped_at: now)
       order.update!(status: "shipped", shipped_at: now)
       audit!(admin, "shipment_shipped", shipment, order, request)
+      NotificationEventService.call!(event_type: "order_shipped", source: shipment)
       shipment
     end
   end

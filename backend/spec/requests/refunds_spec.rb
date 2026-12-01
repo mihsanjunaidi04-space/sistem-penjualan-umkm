@@ -257,6 +257,23 @@ RSpec.describe 'Admin manual refunds API', type: :request do
     expect(AuditLog.where(user: admin, action: 'refund_processed').count).to eq(2)
   end
 
+  it 'does not restore voucher quota when a used order receives a refund' do
+    order, _product, payment = paid_payment
+    customer = order.user
+    admin = user(role: 'admin')
+    voucher = Voucher.create!(code: "USED-#{SecureRandom.hex(3)}", discount_type: 'fixed', discount_value: 1_000)
+    order.update!(voucher_code_snapshot: voucher.code, discount_amount: 1_000)
+    redemption = VoucherRedemption.create!(voucher:, user: customer, order:, status: 'used', reserved_at: Time.current, used_at: Time.current)
+
+    create_refund(payment, admin, amount: 10_000, key: 'used-voucher-refund')
+    refund_id = JSON.parse(response.body).dig('data', 'refund', 'id')
+    post "/admin/refunds/#{refund_id}/process", params: { reference_number: 'TRANSFER-USED-VOUCHER' }, headers: headers(admin), as: :json
+
+    expect(response).to have_http_status(:ok)
+    expect(redemption.reload.status).to eq('used')
+    expect(payment.reload.status).to eq('paid')
+  end
+
   it 'counts pending refunds against the cap but excludes rejected refunds' do
     _order, _product, payment = paid_payment
     admin = user(role: 'admin')

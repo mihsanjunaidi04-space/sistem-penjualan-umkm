@@ -89,24 +89,290 @@ RSpec.describe 'Manual transfer payment API', type: :request do
     expect(order.inventory_reservations.first.reload.status).to eq('converted')
     expect(InventoryMovement.where(order: order, movement_type: 'stock_out').count).to eq(1)
     expect(AuditLog.where(action: 'payment_approved', resource_id: payment.id.to_s).count).to eq(1)
+    expect(Notification.where(user: customer, type: 'payment_approved').count).to eq(1)
     post "/admin/payments/#{payment.id}/approve", headers: headers(admin)
     expect(response).to have_http_status(:unprocessable_content)
     expect(product.reload.stock_on_hand).to eq(2)
+  end
+
+  it 'uses a reserved voucher after its configuration changes post-checkout' do
+    customer = user
+    admin = user(role: 'admin')
+    order, _product, payment = order_for(customer)
+    voucher = Voucher.create!(code: "SNAPSHOT-#{SecureRandom.hex(3)}", discount_type: 'fixed', discount_value: 5_000)
+    order.update!(discount_amount: 5_000, voucher_code_snapshot: voucher.code, total_amount: 45_000)
+    payment.update!(amount: 45_000)
+    redemption = VoucherRedemption.create!(voucher:, user: customer, order:, status: 'reserved', reserved_at: Time.current)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    voucher.update!(discount_value: 15_000, minimum_purchase: 100_000, is_active: false)
+
+    post "/admin/payments/#{payment.id}/approve", headers: headers(admin)
+
+    expect(response).to have_http_status(:ok)
+    expect(redemption.reload.status).to eq('used')
+    expect(order.reload).to have_attributes(discount_amount: 5_000, voucher_code_snapshot: voucher.code, total_amount: 45_000)
+    expect(payment.reload).to have_attributes(status: 'paid', amount: 45_000)
   end
 
   it 'rejects with reason and permits resubmission before deadline' do
     customer = user
     admin = user(role: 'admin')
     order, = order_for(customer)
+    original_deadline = order.payment_deadline_at
     post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
     post "/admin/payments/#{order.payment.id}/reject", params: { reason: 'Nominal tidak terbaca' }, headers: headers(admin), as: :json
     expect(response).to have_http_status(:ok)
     expect(order.payment.reload.status).to eq('rejected')
     expect(order.reload.status).to eq('awaiting_payment')
+    expect(order.payment_deadline_at).to eq(original_deadline)
     post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload('retry.png') }, headers: headers(customer)
     expect(response).to have_http_status(:created)
     expect(order.payment.reload.status).to eq('waiting_verification')
     expect(order.payment.verification_events.count).to eq(1)
+    expect(order.reload.payment_deadline_at).to eq(original_deadline)
+    post "/admin/payments/#{order.payment.id}/reject", params: { reason: 'Bukti kedua tidak sesuai' }, headers: headers(admin), as: :json
+    expect(response).to have_http_status(:ok)
+    expect(Notification.where(user: customer, type: 'payment_rejected').count).to eq(2)
+    expect(Notification.where(user: customer, type: 'payment_rejected').pluck(:event_key).uniq.length).to eq(2)
+  end
+
+  it 'accepts proof uploaded exactly at the deadline and allows approval after it' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, payment = order_for(customer)
+    deadline = order.payment_deadline_at.change(usec: 0)
+    order.update_columns(payment_deadline_at: deadline)
+    deadline = order.reload.payment_deadline_at
+
+    travel_to(deadline) do
+      post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+      expect(response).to have_http_status(:created)
+      expect(payment.payment_proofs.sole.uploaded_at).to eq(deadline)
+    end
+
+    travel_to(deadline + 2.hours) do
+      post "/admin/payments/#{payment.id}/approve", headers: headers(admin)
+      expect(response).to have_http_status(:ok)
+    end
+
+    expect(payment.reload.status).to eq('paid')
+    expect(order.reload.status).to eq('processing')
+    expect(product.reload).to have_attributes(stock_on_hand: 2, reserved_stock: 0)
+    expect(order.inventory_reservations.sole.status).to eq('converted')
+  end
+
+  it 'keeps a timely submitted proof and reservation pending after the upload deadline' do
+    customer = user
+    order, product, payment = order_for(customer)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    deadline = order.payment_deadline_at
+
+    InventoryReservationExpiryService.call(now: deadline + 1.second)
+
+    expect(payment.reload.status).to eq('waiting_verification')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(order.inventory_reservations.sole.status).to eq('reserved')
+    expect(product.reload.reserved_stock).to eq(1)
+  end
+
+  it 'expires and releases the entire order atomically when proof is rejected after deadline' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, payment = order_for(customer)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    proof = payment.payment_proofs.sole
+    voucher = Voucher.create!(code: "LATE-#{SecureRandom.hex(3).upcase}", discount_type: 'fixed', discount_value: 100)
+    redemption = VoucherRedemption.create!(voucher: voucher, user: customer, order: order, status: 'reserved', reserved_at: Time.current)
+
+    travel_to(order.payment_deadline_at + 1.second) do
+      post "/admin/payments/#{payment.id}/reject", params: { reason: 'Dana tidak diterima' }, headers: headers(admin), as: :json
+      expect(response).to have_http_status(:ok)
+    end
+
+    expect(payment.reload.status).to eq('expired')
+    expect(order.reload).to have_attributes(status: 'cancelled', cancelled_at: be_present)
+    expect(proof.reload.status).to eq('rejected')
+    expect(order.inventory_reservations.sole.status).to eq('released')
+    expect(product.reload.reserved_stock).to eq(0)
+    expect(redemption.reload.status).to eq('released')
+    expect(InventoryMovement.where(order: order, movement_type: 'reservation_release').count).to eq(1)
+    expect(PaymentVerificationEvent.where(payment: payment, decision: 'rejected').count).to eq(1)
+    expect(AuditLog.where(action: 'payment_rejected_after_deadline', resource_id: payment.id.to_s).count).to eq(1)
+    expect(Notification.where(user: customer, type: 'payment_expired').count).to eq(1)
+    expect(Notification.where(user: customer, type: 'payment_rejected')).to be_empty
+  end
+
+  it 'rolls back late rejection when verification event creation fails' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, payment = order_for(customer)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    proof = payment.payment_proofs.sole
+    failure = ActiveRecord::StatementInvalid.new('injected verification event failure')
+    allow(PaymentVerificationEvent).to receive(:create!).and_raise(failure)
+
+    expect do
+      travel_to(order.payment_deadline_at + 1.second) do
+        PaymentApprovalService.reject!(payment_id: payment.id, admin: admin, reason: 'Tidak sesuai', request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.10', user_agent: 'RSpec'))
+      end
+    end.to raise_error(failure)
+
+    expect(payment.reload.status).to eq('waiting_verification')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(proof.reload.status).to eq('submitted')
+    expect(order.inventory_reservations.sole.status).to eq('reserved')
+    expect(product.reload.reserved_stock).to eq(1)
+    expect(InventoryMovement.where(order: order, movement_type: 'reservation_release')).to be_empty
+    expect(AuditLog.where(resource_type: 'Payment', resource_id: payment.id.to_s).where(action: 'payment_rejected_after_deadline')).to be_empty
+  end
+
+  it 'rolls back late rejection when audit log creation fails' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, payment = order_for(customer)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    proof = payment.payment_proofs.sole
+    failure = ActiveRecord::StatementInvalid.new('injected audit log failure')
+    allow(AuditLog).to receive(:create!).and_raise(failure)
+
+    expect do
+      travel_to(order.payment_deadline_at + 1.second) do
+        PaymentApprovalService.reject!(payment_id: payment.id, admin: admin, reason: 'Tidak sesuai', request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.10', user_agent: 'RSpec'))
+      end
+    end.to raise_error(failure)
+
+    expect(payment.reload.status).to eq('waiting_verification')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(proof.reload.status).to eq('submitted')
+    expect(order.inventory_reservations.sole.status).to eq('reserved')
+    expect(product.reload.reserved_stock).to eq(1)
+    expect(PaymentVerificationEvent.where(payment: payment, decision: 'rejected')).to be_empty
+  end
+
+  it 'rolls back late rejection, released reservations, audit, and verification event when notification insertion fails' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, payment = order_for(customer)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    proof = payment.payment_proofs.sole
+    failure = ActiveRecord::StatementInvalid.new('injected notification insert failure')
+    allow(Notification).to receive(:insert_all).and_raise(failure)
+
+    expect do
+      travel_to(order.payment_deadline_at + 1.second) do
+        PaymentApprovalService.reject!(payment_id: payment.id, admin:, reason: 'Dana tidak sesuai', request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.21', user_agent: 'RSpec'))
+      end
+    end.to raise_error(failure)
+
+    expect(payment.reload.status).to eq('waiting_verification')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(proof.reload.status).to eq('submitted')
+    expect(order.inventory_reservations.sole.status).to eq('reserved')
+    expect(product.reload.reserved_stock).to eq(1)
+    expect(InventoryMovement.where(order: order, movement_type: 'reservation_release')).to be_empty
+    expect(PaymentVerificationEvent.where(payment: payment, decision: 'rejected')).to be_empty
+    expect(AuditLog.where(action: 'payment_rejected_after_deadline', resource_id: payment.id.to_s)).to be_empty
+    expect(Notification.where(user: customer)).to be_empty
+  end
+
+  it 'rejects a proof upload after the original deadline' do
+    customer = user
+    order, = order_for(customer)
+
+    travel_to(order.payment_deadline_at + 1.second) do
+      post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    end
+
+    expect(response).to have_http_status(:unprocessable_content)
+    expect(JSON.parse(response.body).dig('error', 'code')).to eq('PAYMENT_DEADLINE_PASSED')
+    expect(order.payment.payment_proofs).to be_empty
+  end
+
+  it 'expires a timely rejected proof when its original deadline later passes' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, payment = order_for(customer)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    original_deadline = order.reload.payment_deadline_at
+    post "/admin/payments/#{payment.id}/reject", params: { reason: 'Bukti tidak sesuai' }, headers: headers(admin), as: :json
+    expect(response).to have_http_status(:ok)
+    expect(payment.reload.status).to eq('rejected')
+    expect(order.reload.status).to eq('awaiting_payment')
+
+    InventoryReservationExpiryService.call(now: original_deadline + 1.second)
+
+    expect(payment.reload.status).to eq('expired')
+    expect(order.reload.status).to eq('cancelled')
+    expect(order.inventory_reservations.sole.status).to eq('released')
+    expect(product.reload.reserved_stock).to eq(0)
+    expect(InventoryMovement.where(order: order, movement_type: 'reservation_release').count).to eq(1)
+    expect(Notification.where(user: customer, type: 'payment_expired').count).to eq(1)
+    InventoryReservationExpiryService.call(now: original_deadline + 2.seconds)
+    expect(Notification.where(user: customer, type: 'payment_expired').count).to eq(1)
+  end
+
+  it 'rolls back approval, verification event, and audit when notification insertion fails' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, payment = order_for(customer)
+    post "/customer/orders/#{order.id}/payment-proof", params: { proof: png_upload }, headers: headers(customer)
+    proof = payment.payment_proofs.sole
+    failure = ActiveRecord::StatementInvalid.new('injected notification insert failure')
+    allow(Notification).to receive(:insert_all).and_raise(failure)
+
+    expect do
+      PaymentApprovalService.approve!(payment_id: payment.id, admin: admin, request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.20', user_agent: 'RSpec'))
+    end.to raise_error(failure)
+
+    expect(payment.reload.status).to eq('waiting_verification')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(proof.reload.status).to eq('submitted')
+    expect(order.inventory_reservations.sole.status).to eq('reserved')
+    expect(product.reload).to have_attributes(stock_on_hand: 3, reserved_stock: 1)
+    expect(PaymentVerificationEvent.where(payment: payment)).to be_empty
+    expect(AuditLog.where(action: 'payment_approved', resource_id: payment.id.to_s)).to be_empty
+    expect(Notification.where(user: customer)).to be_empty
+  end
+
+  it 'rolls back late expiry and reservation release when notification insertion fails' do
+    customer = user
+    order, product, payment = order_for(customer)
+    reservation = order.inventory_reservations.sole
+    failure = ActiveRecord::StatementInvalid.new('injected notification insert failure')
+    allow(Notification).to receive(:insert_all).and_raise(failure)
+
+    expect do
+      InventoryReservationExpiryService.call(now: order.payment_deadline_at + 1.second)
+    end.to raise_error(failure)
+
+    expect(payment.reload.status).to eq('pending')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(reservation.reload.status).to eq('reserved')
+    expect(product.reload.reserved_stock).to eq(1)
+    expect(InventoryMovement.where(order: order, movement_type: 'reservation_release')).to be_empty
+    expect(Notification.where(user: customer)).to be_empty
+  end
+
+  it 'does not expire a paid payment or release a reservation twice' do
+    customer = user
+    order, product, payment = order_for(customer)
+    reservation = order.inventory_reservations.sole
+    reservation.update!(expires_at: 1.second.ago)
+    payment.update!(status: 'paid')
+
+    InventoryReservationExpiryService.call(now: Time.current)
+
+    expect(payment.reload.status).to eq('paid')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(reservation.reload.status).to eq('reserved')
+    expect(product.reload.reserved_stock).to eq(1)
+    expect(InventoryMovement.where(order: order, movement_type: 'reservation_release')).to be_empty
+
+    payment.update!(status: 'rejected')
+    InventoryReservationExpiryService.call(now: Time.current)
+    InventoryReservationExpiryService.call(now: Time.current)
+    expect(reservation.reload.status).to eq('released')
+    expect(InventoryMovement.where(order: order, movement_type: 'reservation_release').count).to eq(1)
   end
 
   it 'does not permit customer verification or access to another proof' do

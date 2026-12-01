@@ -2,15 +2,24 @@ class PaymentsController < ApplicationController
   before_action :require_customer!
 
   def upload_proof
-    order = current_user.orders.includes(:payment).find(params[:order_id])
-    payment = order.payment
-    return render_error(:unprocessable_content, "PAYMENT_UNAVAILABLE", "Pembayaran tidak dapat diunggah untuk pesanan ini.") unless payment && %w[pending rejected].include?(payment.status) && order.status == "awaiting_payment"
-    return render_error(:conflict, "CANCELLATION_PENDING", "Pembatalan pesanan sedang menunggu keputusan.") if order.cancellation_requests.where(status: "pending").exists?
-    return render_error(:unprocessable_content, "PAYMENT_DEADLINE_PASSED", "Tenggat pembayaran telah lewat.") if order.payment_deadline_at <= Time.current
-
+    payment = nil
     proof = ActiveRecord::Base.transaction do
+      order = current_user.orders.includes(:payment).find(params[:order_id])
+      payment = order.payment
+      unless payment && %w[pending rejected].include?(payment.status) && order.status == "awaiting_payment"
+        raise PaymentProofUploadService::Error.new("PAYMENT_UNAVAILABLE", "Pembayaran tidak dapat diunggah untuk pesanan ini.")
+      end
+      if order.cancellation_requests.where(status: "pending").exists?
+        raise PaymentProofUploadService::Error.new("CANCELLATION_PENDING", "Pembatalan pesanan sedang menunggu keputusan.")
+      end
+      now = Time.current
+      if now > order.payment_deadline_at
+        raise PaymentProofUploadService::Error.new("PAYMENT_DEADLINE_PASSED", "Tenggat pembayaran telah lewat.")
+      end
+
       options = { payment: payment, upload: params[:proof] }
       options[:root] = storage_root if storage_root
+      options[:uploaded_at] = now
       proof = PaymentProofUploadService.call(**options)
       payment.update!(status: "waiting_verification", rejection_reason: nil)
       proof

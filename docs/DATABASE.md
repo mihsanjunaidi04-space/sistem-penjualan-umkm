@@ -169,6 +169,9 @@ Kolom `id`, `created_at`, dan `updated_at` yang lazim pada Rails tidak selalu di
 - `product_id` FK, optional `order_id` FK, `movement_type`, `quantity`, `stock_before`, `stock_after`, `reference`, `notes`, `created_by` FK users.
 - Movement: `stock_in`, `stock_out`, `reservation`, `reservation_release`, `reservation_conversion`, `adjustment`, `return`.
 - Riwayat normal bersifat append-only pada tingkat aplikasi; koreksi dicatat sebagai movement baru.
+- Perubahan stok fisik admin melalui endpoint produk menulis alasan yang sudah di-trim ke `notes`; `created_by`, delta bertanda, `stock_before`, `stock_after`, dan timestamp dicatat bersama dalam transaksi yang sama dengan perubahan produk. Perubahan nol tidak membuat movement.
+- Riwayat admin dibaca dari tabel ini dengan pagination dan filter `product_id`, `movement_type`, serta rentang `created_at` kalender WITA. Tidak ada kolom atau tabel baru untuk Advanced Inventory.
+- Index yang tersedia mencakup `product_id` dan `created_by`; belum ada index `created_at` atau komposit untuk sorting/filter riwayat. Query history tetap dibatasi pagination di SQL; pantau ukuran tabel dan query latency sebelum menambah index.
 
 ### 4.6 Shipping
 
@@ -186,28 +189,50 @@ Kolom `id`, `created_at`, dan `updated_at` yang lazim pada Rails tidak selalu di
 
 **vouchers**
 - `code` unique, `description`, `discount_type`, `discount_value`, `minimum_purchase`, `maximum_discount`, `usage_limit`, `per_user_limit`, `starts_at`, `expires_at`, `is_active`.
-- Discount type: `fixed`, `percentage`.
+- Jenis diskon: `fixed`, `percentage`. Kontrak M10: nilai diskon harus positif; persentase maksimal 100; diskon fixed tidak boleh melebihi subtotal produk; minimum pembelian memakai subtotal produk sebelum diskon dan tidak termasuk ongkir; diskon persentase dibulatkan ke bawah ke rupiah bulat. `maximum_discount` hanya membatasi diskon persentase; nilai nol berarti tanpa batas dan tidak berlaku untuk fixed.
+- Kode voucher di-trim dan diubah ke uppercase sebelum pencarian/penyimpanan; keunikan dinilai setelah normalisasi. `usage_limit` dan `per_user_limit` nol berarti tidak terbatas. `starts_at` inklusif dan `expires_at` eksklusif; nilai null tidak membatasi sisi tersebut. Satu voucher berlaku untuk seluruh produk aktif yang memenuhi ketentuan dalam satu order; targeting produk/kategori tidak didukung.
+- Model menormalisasi kode dan memvalidasi field/tipe serta batas nilai diskon; `VoucherEligibilityService` menghitung diskon integer dan membaca kuota `reserved` + `used` untuk preview maupun validasi checkout otoritatif. Constraint database menjamin keunikan kode tersimpan, tipe diskon yang dikenal, nilai diskon/minimum/limit nonnegatif, dan relasi redemption. Syarat nilai diskon positif, batas persentase maksimal 100%, serta kecocokan pemilik redemption dengan order ditegakkan model/service.
 
 **voucher_redemptions**
-- `voucher_id` FK, `user_id` FK, `order_id` unique nullable FK, `status`, `reserved_at`, `used_at`, `released_at`.
+- `voucher_id` FK, `user_id` FK, `order_id` unique NOT NULL FK, `status`, `reserved_at`, `used_at`, `released_at`. Migration `20261126130000` memeriksa redemption tanpa order, order hilang, dan ketidakcocokan pemilik sebelum mengubah `order_id` menjadi NOT NULL; migration berhenti dengan jumlah kategori masalah dan tidak menghapus atau mengisi data.
 - Status: `reserved`, `used`, `released`.
+- Lifecycle Voucher checkout berstatus **Implemented (M10-03B)**: kuota menghitung status `reserved` dan `used`; `released` dikecualikan. Redemption direservasi atomik dengan checkout, berubah menjadi `used` atomik dengan approval pembayaran, atau menjadi `released` atomik dengan expiry/pembatalan yang disetujui sebelum approval, termasuk rejection bukti setelah tenggat. Pembatalan yang ditolak tidak mengubah redemption. Refund setelah status `used` tidak mengembalikan kuota pada MVP. `order_id` wajib dan unik, sedangkan kesamaan `user_id` redemption dengan pemilik order divalidasi model/service dalam transaksi.
+
+#### Production preflight untuk migration `20261126130000`
+
+Sebelum deployment production, ambil backup yang konsisten dan ikuti prosedur maintenance/deployment proyek. Pada host production, pastikan database SQLite yang diperiksa adalah database production yang benar (jalur yang dikonfigurasi untuk `RAILS_ENV=production`, saat ini `storage/production.sqlite3`). Jalankan hanya query baca berikut dengan SQLite CLI dalam mode read-only, misalnya dari root backend:
+
+```sh
+sqlite3 -readonly storage/production.sqlite3 "SELECT COUNT(*) AS null_order_id FROM voucher_redemptions WHERE order_id IS NULL;"
+sqlite3 -readonly storage/production.sqlite3 "SELECT COUNT(*) AS missing_order FROM voucher_redemptions vr LEFT JOIN orders o ON o.id = vr.order_id WHERE vr.order_id IS NOT NULL AND o.id IS NULL;"
+sqlite3 -readonly storage/production.sqlite3 "SELECT COUNT(*) AS owner_mismatch FROM voucher_redemptions vr INNER JOIN orders o ON o.id = vr.order_id WHERE vr.user_id <> o.user_id;"
+```
+
+Query tersebut tidak mengubah data dan hanya menampilkan jumlah untuk tiap kategori. Jika salah satu jumlah bukan nol, hentikan deployment dan jangan jalankan migration. Rekonsiliasi harus melalui proses terpisah yang ditinjau dan disetujui; jangan menghapus redemption atau menebak/mengisi `order_id` secara otomatis. Jalankan migration hanya setelah ketiga jumlah production sama dengan nol. Migration mengulang pemeriksaan fail-closed sebagai perlindungan kedua. Hasil pemeriksaan development atau test bukan bukti kondisi database production, dan production belum dinyatakan bersih atau telah berhasil dimigrasikan sebelum operator menjalankan serta meninjau preflight tersebut.
 
 ### 4.8 Engagement
 
 **wishlists**
-- `user_id` FK; satu wishlist per customer.
+- `user_id` FK; unique index memastikan satu wishlist per customer. Wishlist dibuat ketika item pertama ditambahkan, bukan oleh GET.
 
 **wishlist_items**
 - `wishlist_id` FK, `product_id` FK.
-- Unique `(wishlist_id, product_id)`.
+- Unique `(wishlist_id, product_id)` mencegah produk duplikat. Kedua relasi memakai foreign key dengan `RESTRICT`; item inactive tetap disimpan sampai customer menghapusnya.
+- Tidak ada snapshot harga/stok dan tidak ada relasi ke inventory reservation. Harga/stok dibaca dari Product saat wishlist diminta.
 
 **reviews**
 - `user_id` FK, `product_id` FK, `order_item_id` unique FK, `rating`, `comment`, `is_visible`.
 - Rating 1–5.
-- Review hanya untuk order item yang memenuhi syarat pembelian.
+- Review hanya untuk order item yang memenuhi syarat pembelian; model memvalidasi user pemilik order dan kecocokan product dengan order item. `order_item_id` unique membatasi satu review per pembelian.
+- `comment` nullable, teks biasa, maksimum 2.000 karakter; moderasi hanya mengubah `is_visible`, beralasan, dan mencatat actor/reason pada AuditLog dalam transaksi yang sama.
+- Kuota pembuatan per customer menggunakan `auth_rate_limit_counters` dengan key HMAC user; kegagalan storage menolak pembuatan review (fail-closed). Tidak ada tabel atau migration baru.
 
 **notifications**
-- `user_id` FK, `type`, `title`, `message`, `data`, `read_at`.
+- Schema saat ini: `user_id` NOT NULL FK (`ON DELETE RESTRICT`), `type` (maksimum 50 karakter), `title` (maksimum 180 karakter), `message`, `data` (teks JSON), `read_at`, `event_key` NOT NULL (maksimum 180 karakter), dan timestamps. Index terpisah tersedia pada `user_id` dan `read_at`; unique index `index_notifications_on_user_id_and_event_key` menegakkan deduplikasi dalam scope user.
+- Migration `20261128090000_add_event_key_to_notifications` memvalidasi tipe historis terhadap allowlist tujuh event, berhenti sebelum perubahan jika menemukan nilai tak dikenal, lalu mengisi baris lama dengan key deterministik `legacy:<notification_id>` sebelum menetapkan NOT NULL dan unique index. Migration tidak menghapus/mengganti histori notification.
+- Tipe yang diizinkan model/service: `order_created`, `payment_approved`, `payment_rejected`, `payment_expired`, `order_cancelled`, `order_shipped`, `order_completed`. Event key stabil memuat versi, tipe event, order ID, tipe dan ID sumber. `order_created` memakai order; approval/rejection memakai PaymentVerificationEvent; expiry memakai payment (sehingga expiry job dan rejection terlambat satu identitas); cancellation memakai CancellationRequest; shipped memakai shipment; completed memakai order. Prefix mencegah tabrakan ID antar-tabel. Key bukan data API.
+- Backend Notifications **Implemented (M10 Notifications backend)**. Recipient customer pemilik order diturunkan dari transaksi; data hanya berisi `order_id` untuk navigasi internal. Semua list/read dibatasi ke recipient; `read_at` hanya diubah oleh endpoint mark-read dan tidak dapat dikembalikan ke unread. Tidak ada delete/cleanup otomatis atau inbox admin; retensi tetap keputusan operasional dan penghapusan akun memperhatikan FK `RESTRICT`.
+- Index pagination/read-count yang lebih khusus dapat dievaluasi dengan query plan dan volume. Tidak ada index tambahan yang ditambahkan tanpa bukti kebutuhan; unique `(user_id, event_key)` adalah constraint deduplikasi yang aktif.
 
 ### 4.9 Governance
 
@@ -287,7 +312,7 @@ Dalam transaksi:
 5. Buat order dan item snapshot.
 6. Buat payment `pending`.
 7. Buat reservation `reserved`.
-8. Buat voucher redemption `reserved` bila dipakai.
+8. Jika `voucher_code` dipakai, backend menormalisasi kode, memvalidasi ulang eligibility dan kuota secara otoritatif dalam transaksi sebelum membuat redemption `reserved`; preview sebelumnya tidak menahan kuota.
 9. Simpan deadline 12 jam.
 10. Simpan hasil idempotency.
 11. Commit.
@@ -300,22 +325,29 @@ Concurrency harus diuji. SQLite satu writer aktif; gunakan transaksi singkat dan
 - Reservation tetap ditahan selama pemeriksaan.
 - Admin approve/reject.
 - Rejection dan resubmission mengikuti tenggat yang berlaku.
+- Lifecycle tenggat bukti pembayaran backend (M10-02A): **Implemented**. Batas 12 jam adalah tenggat upload customer, bukan waktu pemeriksaan admin. Bukti tepat waktu mempertahankan reservasi ketika masih menunggu pemeriksaan dan dapat disetujui setelah tenggat jika state payment/order masih memenuhi syarat. Rejection sebelum tenggat mengizinkan upload ulang hanya sampai tenggat awal. Rejection setelah tenggat mengubah proof menjadi `rejected`, payment menjadi `expired`, order menjadi `cancelled`, dan melepas reservasi stok serta redemption `reserved` bila ada. Bukti yang belum diperiksa tidak otomatis ditolak atau kedaluwarsa.
+- Approval, rejection, expiry, dan cancellation membaca ulang state terkini dalam transaksi SQLite yang diserialisasi. Rejection setelah tenggat mencakup perubahan proof/payment/order, pelepasan reservation, `PaymentVerificationEvent`, dan `AuditLog`; kegagalan event atau audit membatalkan perubahan database dalam transaksi tersebut. Payment `paid` tidak dapat berubah kembali menjadi `rejected` atau `expired`.
+- Risiko follow-up: file bukti ditulis ke filesystem sebelum record database sehingga rollback dapat meninggalkan file privat yatim. SQLite lock yang melewati busy timeout 5 detik dapat menggagalkan request/job; retry generik belum ditambahkan. Test interleaving tidak mencakup setiap kemungkinan lock failure atau assertion jumlah AuditLog untuk seluruh interleaving.
 - SLA verifikasi admin belum ditetapkan dan harus menjadi kebijakan operasional.
 - Retensi bukti pembayaran: 1 tahun setelah transaksi selesai (keputusan owner D7). Setelah periode tersebut, file bukti dihapus atau dianonimkan.
 
 ### Approval pembayaran
 Dalam transaksi atomik:
 - Validasi payment/order belum diproses.
+- Approval setelah tenggat unggah hanya diizinkan untuk bukti yang diunggah tepat waktu dan payment yang masih `waiting_verification`; status terkini diperiksa dalam transaksi. Payment `paid` tidak dapat ditolak atau di-expire.
 - Payment menjadi `paid`.
 - Kurangi `stock_on_hand` dan `reserved_stock`.
 - Reservation menjadi `converted`.
 - Buat inventory movement.
-- Voucher redemption menjadi `used`.
+- Voucher redemption yang terkait menjadi `used`.
 - Order menjadi `processing`.
-- Buat audit log/notifikasi.
+- Buat AuditLog sesuai aturan transaksi. Payment approval membuat event `payment_approved` Notification untuk customer dalam transaksi yang sama; notification bukan pengganti AuditLog.
 
 ### Expiry
 - Jika tidak ada proof sebelum 12 jam: payment `expired`, order `cancelled`, reservation dan voucher redemption `released`.
+- **Implemented (M10-02A):** bukti tepat waktu yang masih menunggu pemeriksaan mencegah expiry otomatis setelah tenggat. Jika admin menolaknya setelah tenggat, transaksi rejection meng-expire payment/order dan melepas stok serta redemption `reserved` bila ada. Penolakan sebelum tenggat tidak mengulang tenggat; payment yang sudah `paid` tidak diubah ke `rejected` atau `expired`.
+- Transaksi approval, rejection, expiry, dan cancellation membaca/memvalidasi status terkini sebelum transisi. Perubahan status payment/order dan konversi/pelepasan reservation dilakukan atomik satu kali pada lifecycle terkait.
+- Khusus rejection setelah tenggat, update payment/proof/order, pelepasan inventory reservation, perubahan voucher redemption ke `released` bila ada, `PaymentVerificationEvent`, dan `AuditLog` berada dalam transaksi database yang sama. Kegagalan menyimpan event atau audit me-roll back seluruh perubahan database tersebut.
 - Job harus idempotent dan memeriksa status terbaru sebelum perubahan.
 
 ### Cancellation/refund
@@ -332,6 +364,10 @@ Dalam transaksi atomik:
 - Selesaikan setelah tujuh hari jika masih memenuhi syarat.
 - Jangan menyelesaikan order yang sudah berubah status atau memiliki sengketa aktif yang tercatat.
 - Fitur dispute/sengketa tidak termasuk dalam MVP (keputusan owner D8). Auto-completion tidak memiliki exception handling untuk sengketa. Pesanan yang sedang disengketakan tidak dapat ditahan melalui mekanisme dispute yang belum tersedia. Evaluasi fitur dispute pada milestone berikutnya.
+
+### Reporting and advanced analytics data
+
+M9 dashboard dan report memakai data transaksi yang sudah tersimpan: `orders.created_at`, `payments.verified_at` dengan status pembayaran yang memenuhi definisi laporan, `refunds.processed_at`, snapshot `order_items`, serta snapshot stok dan inventory movements. Perbandingan periode M10 yang disetujui dapat menggunakan sumber dan definisi metrik tersebut serta menghitung periode kalender sebelumnya pada WITA; cakupan ini tidak memerlukan tabel atau perubahan schema baru. Sistem tidak menyediakan histori transisi status order/payment yang lengkap untuk merekonstruksi status historis, sehingga analitik tersebut berada di luar kontrak. Tidak ada index baru yang ditetapkan: sebelum optimasi schema, periksa query aktual dengan `EXPLAIN QUERY PLAN` dan ukur pada volume data representatif; jangan menyimpulkan kebutuhan index hanya dari nama kolom atau database test kecil.
 
 ## 7. Constraint dan index
 

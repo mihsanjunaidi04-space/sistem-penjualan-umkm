@@ -313,4 +313,50 @@ RSpec.describe "Admin reports API", type: :request do
       expect(response.headers["Content-Disposition"]).to be_nil
     end
   end
+
+  describe "GET /admin/reports/analytics" do
+    it "allows admin and returns current and preceding period comparisons with separate series" do
+      admin = user(role: "admin")
+
+      get "/admin/reports/analytics?from=2090-03-01&to=2090-03-02&group_by=month", headers: headers(admin)
+
+      expect(response).to have_http_status(:ok)
+      json = JSON.parse(response.body)
+      expect(json["success"]).to be(true)
+      expect(json.dig("data", "periods")).to eq(
+        "current" => { "from" => "2090-03-01", "to" => "2090-03-02", "timezone" => "Asia/Makassar" },
+        "previous" => { "from" => "2090-02-27", "to" => "2090-02-28", "timezone" => "Asia/Makassar" }
+      )
+      expect(json.dig("data", "group_by")).to eq("month")
+      expect(json.dig("data", "metrics", "sales", "net_receipts_amount")).to eq(
+        "current" => 0, "previous" => 0, "delta" => 0, "percentage_delta" => nil
+      )
+      expect(json.dig("data", "series", "sales", "current").map { |row| row["bucket"] }).to eq([ "2090-03" ])
+      expect(json.dig("data", "series", "sales", "previous").map { |row| row["bucket"] }).to eq([ "2090-02" ])
+      expect(json.to_s).not_to match(/email|phone|address|reference_number|payment_proof/i)
+    end
+
+    it "rejects unauthenticated and customer access" do
+      get "/admin/reports/analytics?from=2090-03-01&to=2090-03-01"
+      expect(response).to have_http_status(:unauthorized)
+
+      get "/admin/reports/analytics?from=2090-03-01&to=2090-03-01", headers: headers(user)
+      expect(response).to have_http_status(:forbidden)
+    end
+
+    it "uses standard report errors for required, invalid, reversed, overlong, and invalid grouping parameters" do
+      admin = user(role: "admin")
+      [
+        [ "", "REPORT_PERIOD_REQUIRED" ],
+        [ "?from=2090-02-30&to=2090-03-01", "REPORT_DATE_INVALID" ],
+        [ "?from=2090-03-02&to=2090-03-01", "REPORT_PERIOD_INVALID" ],
+        [ "?from=2090-01-01&to=2091-01-02", "REPORT_PERIOD_TOO_LONG" ],
+        [ "?from=2090-03-01&to=2090-03-01&group_by=year", "REPORT_GROUP_BY_INVALID" ]
+      ].each do |query, code|
+        get "/admin/reports/analytics#{query}", headers: headers(admin)
+        expect(response).to have_http_status(:unprocessable_content)
+        expect(JSON.parse(response.body).dig("error", "code")).to eq(code)
+      end
+    end
+  end
 end

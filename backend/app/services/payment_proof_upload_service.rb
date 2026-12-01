@@ -12,7 +12,7 @@ class PaymentProofUploadService
     end
   end
 
-  def self.call(payment:, upload:, root: PrivatePaymentProofStorage::ROOT)
+  def self.call(payment:, upload:, root: PrivatePaymentProofStorage::ROOT, uploaded_at: Time.current)
     raise Error.new("FILE_REQUIRED", "Bukti transfer wajib diunggah.") if upload.blank?
     raise Error.new("FILE_TOO_LARGE", "Ukuran bukti transfer maksimal 5 MB.") if upload.size > MAX_SIZE
 
@@ -21,7 +21,7 @@ class PaymentProofUploadService
     raise Error.new("INVALID_FILE_TYPE", "Bukti transfer harus berupa JPG, PNG, atau WEBP yang valid.") unless ALLOWED[extension] == detected
 
     key, = PrivatePaymentProofStorage.store(upload, root: root)
-    PaymentProof.create!(payment: payment, storage_key: key, original_filename: upload.original_filename.to_s.truncate(255), mime_type: detected, file_size: upload.size, status: "submitted", uploaded_at: Time.current)
+    PaymentProof.create!(payment: payment, storage_key: key, original_filename: upload.original_filename.to_s.truncate(255), mime_type: detected, file_size: upload.size, status: "submitted", uploaded_at: uploaded_at)
   rescue IOError
     raise Error.new("INVALID_FILE_TYPE", "Isi file bukti transfer tidak valid.")
   end

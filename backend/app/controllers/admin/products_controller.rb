@@ -17,12 +17,14 @@ module Admin
 
     def update
       product = Product.find(params[:id])
-      attributes = product_params.to_h.symbolize_keys
+      attributes = update_product_params.to_h.symbolize_keys
       attributes[:slug] = slug_for(attributes[:name]) if attributes[:slug].blank? && attributes[:name].present?
       product = AdminProductUpdateService.call(product:, attributes:, admin: current_user)
       render json: { success: true, data: { product: ::ProductsController.serialize_product(product, request) }, message: "Produk berhasil diubah." }
     rescue AdminProductUpdateService::StockConflict
       render_error(:conflict, "STOCK_UPDATE_CONFLICT", "Stok berubah bersamaan atau tidak dapat dikurangi di bawah jumlah yang direservasi.")
+    rescue AdminProductUpdateService::InvalidStockRequest => error
+      render_error(:unprocessable_content, "VALIDATION_ERROR", error.message, error.details)
     rescue ActiveRecord::RecordInvalid => error
       render_error(:unprocessable_content, "VALIDATION_ERROR", "Data produk tidak valid.", error.record.errors.to_hash)
     rescue ActiveRecord::RecordNotFound
@@ -59,6 +61,10 @@ module Admin
 
     def product_params
       params.permit(:category_id, :name, :slug, :sku, :description, :price, :stock_on_hand, :is_active)
+    end
+
+    def update_product_params
+      params.permit(:category_id, :name, :slug, :sku, :description, :price, :stock_on_hand, :expected_stock_on_hand, :stock_change_reason, :is_active)
     end
 
     def save_product(product)

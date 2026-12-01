@@ -11,11 +11,13 @@ export function AdminLayout() {
         <nav className="sidebar-nav" aria-label="menu admin">
           <NavLink to="/admin">Dashboard</NavLink>
           <NavLink to="/admin/catalog">Katalog</NavLink>
+          <NavLink to="/admin/inventory-movements">Riwayat Stok</NavLink>
           <NavLink to="/admin">Produk</NavLink>
           <NavLink to="/admin/orders">Pesanan</NavLink>
           <NavLink to="/admin/payments">Pembayaran</NavLink>
           <NavLink to="/admin/cancellations">Pembatalan</NavLink>
-          <NavLink to="/admin">Laporan</NavLink>
+          <NavLink to="/admin/reviews">Moderasi ulasan</NavLink>
+          <NavLink to="/admin/reports">Laporan</NavLink>
           <NavLink to="/">Kembali ke publik</NavLink>
           <button type="button" className="sidebar-logout sidebar-logout--admin" onClick={() => void logout()}>
             Logout ({user?.name ?? 'Admin'})

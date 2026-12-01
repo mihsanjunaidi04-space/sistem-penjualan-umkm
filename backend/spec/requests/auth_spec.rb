@@ -286,9 +286,10 @@ RSpec.describe 'Authentication API', type: :request do
     expect(JwtRevocation.where(jti: claims[:jti]).count).to eq(1)
 
     # Commit this record so a newly initialized SQLite connection can observe it.
+    connection_config = ActiveRecord::Base.connection_db_config
     ActiveRecord::Base.connection.execute("COMMIT")
     ActiveRecord::Base.connection_pool.disconnect!
-    ActiveRecord::Base.establish_connection(Rails.application.config.database_configuration.fetch(Rails.env))
+    ActiveRecord::Base.establish_connection(connection_config)
 
     expect(JwtService.revoked?(claims)).to be(true)
     expect(JwtRevocation.find_by!(jti: claims[:jti]).expires_at).to be > Time.current

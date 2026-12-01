@@ -92,11 +92,11 @@ RSpec.describe 'Product catalog API', type: :request do
       get '/admin/products', params: { category_id: category_record.id, q: 'kopi' }, headers: auth_headers(admin)
       expect(JSON.parse(response.body).dig('data', 'products').length).to eq(1)
 
-      patch "/admin/products/#{product_id}", params: { stock_on_hand: 2, reserved_stock: 3 }, headers: auth_headers(admin), as: :json
+      patch "/admin/products/#{product_id}", params: { stock_on_hand: 2, expected_stock_on_hand: 5, stock_change_reason: "  Cycle count  ", reserved_stock: 3 }, headers: auth_headers(admin), as: :json
       expect(response).to have_http_status(:ok)
       updated_product = Product.find(product_id)
       expect(updated_product).to have_attributes(stock_on_hand: 2, reserved_stock: 0)
-      expect(updated_product.inventory_movements.order(:id).last).to have_attributes(movement_type: 'stock_out', quantity: -3, stock_before: 5, stock_after: 2)
+      expect(updated_product.inventory_movements.order(:id).last).to have_attributes(movement_type: 'stock_out', quantity: -3, stock_before: 5, stock_after: 2, notes: "Cycle count")
 
       patch "/admin/products/#{product_id}", params: { is_active: false }, headers: auth_headers(admin), as: :json
       expect(response).to have_http_status(:ok)
@@ -107,21 +107,21 @@ RSpec.describe 'Product catalog API', type: :request do
     it 'records admin stock increases and decreases with the stock change' do
       product_record = product(category, stock_on_hand: 10, reserved_stock: 2)
 
-      patch "/admin/products/#{product_record.id}", params: { stock_on_hand: 15 }, headers: auth_headers(admin), as: :json
+      patch "/admin/products/#{product_record.id}", params: { stock_on_hand: 15, expected_stock_on_hand: 10, stock_change_reason: "  Stock received  " }, headers: auth_headers(admin), as: :json
       expect(response).to have_http_status(:ok)
       expect(product_record.reload).to have_attributes(stock_on_hand: 15, reserved_stock: 2)
-      expect(product_record.inventory_movements.last).to have_attributes(movement_type: 'stock_in', quantity: 5, stock_before: 10, stock_after: 15, created_by: admin)
+      expect(product_record.inventory_movements.last).to have_attributes(movement_type: 'stock_in', quantity: 5, stock_before: 10, stock_after: 15, notes: "Stock received", created_by: admin)
 
-      patch "/admin/products/#{product_record.id}", params: { stock_on_hand: 8 }, headers: auth_headers(admin), as: :json
+      patch "/admin/products/#{product_record.id}", params: { stock_on_hand: 8, expected_stock_on_hand: 15, stock_change_reason: "  Damaged goods  " }, headers: auth_headers(admin), as: :json
       expect(response).to have_http_status(:ok)
       expect(product_record.reload).to have_attributes(stock_on_hand: 8, reserved_stock: 2)
-      expect(product_record.inventory_movements.order(:id).last).to have_attributes(movement_type: 'stock_out', quantity: -7, stock_before: 15, stock_after: 8, created_by: admin)
+      expect(product_record.inventory_movements.order(:id).last).to have_attributes(movement_type: 'stock_out', quantity: -7, stock_before: 15, stock_after: 8, notes: "Damaged goods", created_by: admin)
     end
 
     it 'does not change reserved stock from product parameters or create a zero-delta movement' do
       product_record = product(category, stock_on_hand: 10, reserved_stock: 2)
 
-      patch "/admin/products/#{product_record.id}", params: { name: 'Nama baru', stock_on_hand: 10, reserved_stock: 0 }, headers: auth_headers(admin), as: :json
+      patch "/admin/products/#{product_record.id}", params: { name: 'Nama baru', stock_on_hand: 10, expected_stock_on_hand: 10, reserved_stock: 0 }, headers: auth_headers(admin), as: :json
 
       expect(response).to have_http_status(:ok)
       expect(product_record.reload).to have_attributes(name: 'Nama baru', stock_on_hand: 10, reserved_stock: 2)
@@ -131,10 +131,25 @@ RSpec.describe 'Product catalog API', type: :request do
     it 'rejects stock below reservations without changing product or movement history' do
       product_record = product(category, stock_on_hand: 10, reserved_stock: 2)
 
-      patch "/admin/products/#{product_record.id}", params: { name: 'Should not persist', stock_on_hand: 1 }, headers: auth_headers(admin), as: :json
+      patch "/admin/products/#{product_record.id}", params: { name: 'Should not persist', stock_on_hand: 1, expected_stock_on_hand: 10, stock_change_reason: "Correction" }, headers: auth_headers(admin), as: :json
 
       expect(response).to have_http_status(:unprocessable_content)
       expect(product_record.reload).to have_attributes(name: 'Keripik Singkong', stock_on_hand: 10, reserved_stock: 2)
+      expect(product_record.inventory_movements).to be_empty
+    end
+
+    it 'rejects missing stock preconditions and stale values without persisting unrelated attributes' do
+      product_record = product(category, stock_on_hand: 10, reserved_stock: 2)
+
+      patch "/admin/products/#{product_record.id}", params: { stock_on_hand: 12, stock_change_reason: "Stock count" }, headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(product_record.reload.stock_on_hand).to eq(10)
+      expect(product_record.inventory_movements).to be_empty
+
+      patch "/admin/products/#{product_record.id}", params: { name: "Must not persist", stock_on_hand: 12, expected_stock_on_hand: 9, stock_change_reason: "Stock count" }, headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:conflict)
+      expect(JSON.parse(response.body).dig("error", "code")).to eq("STOCK_UPDATE_CONFLICT")
+      expect(product_record.reload).to have_attributes(name: "Keripik Singkong", stock_on_hand: 10, reserved_stock: 2)
       expect(product_record.inventory_movements).to be_empty
     end
 

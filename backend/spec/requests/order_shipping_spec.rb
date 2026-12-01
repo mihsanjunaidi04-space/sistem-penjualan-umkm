@@ -29,7 +29,11 @@ RSpec.describe 'M8 order, cancellation, and shipping API', type: :request do
     get "/customer/orders/#{order.id}", headers: headers(owner)
     expect(response).to have_http_status(:ok)
     expect(JSON.parse(response.body).dig('data', 'order', 'shipment')).to be_nil
+    expect(JSON.parse(response.body).dig('data', 'order')).to include('discount_amount' => 0, 'voucher_code' => nil)
     expect(JSON.parse(response.body).dig('data', 'order', 'cancellation_requests')).to eq([])
+    get '/customer/orders', headers: headers(owner)
+    expect(response).to have_http_status(:ok)
+    expect(JSON.parse(response.body).dig('data', 'orders', 0)).to include('discount_amount' => 0, 'voucher_code' => nil)
   end
 
   it 'submits cancellation, blocks payment approval, and releases reservation atomically when approved' do
@@ -52,6 +56,29 @@ RSpec.describe 'M8 order, cancellation, and shipping API', type: :request do
     expect(product.reload.reserved_stock).to eq(0)
     expect(order.inventory_reservations.first.reload.status).to eq('released')
     expect(InventoryMovement.where(order: order, movement_type: 'reservation_release').count).to eq(1)
+    expect(Notification.where(user: customer, type: 'order_cancelled').count).to eq(1)
+    expect(Notification.where(user: customer, type: 'payment_rejected')).to be_empty
+  end
+
+  it 'releases reserved voucher use on approved cancellation but retains it when cancellation is rejected' do
+    customer = user
+    admin = user(role: 'admin')
+    order, = order_for(customer)
+    voucher = Voucher.create!(code: "CANCEL-#{SecureRandom.hex(3)}", discount_type: 'fixed', discount_value: 1_000)
+    order.update!(voucher_code_snapshot: voucher.code, discount_amount: 1_000)
+    redemption = VoucherRedemption.create!(voucher:, user: customer, order:, status: 'reserved', reserved_at: Time.current)
+
+    post "/customer/orders/#{order.id}/cancellation-requests", params: { reason: 'Berubah pikiran' }, headers: headers(customer), as: :json
+    cancellation_id = JSON.parse(response.body).dig('data', 'cancellation_request', 'id')
+    post "/admin/cancellation-requests/#{cancellation_id}/reject", params: { admin_note: 'Tetap diproses.' }, headers: headers(admin), as: :json
+    expect(response).to have_http_status(:ok)
+    expect(redemption.reload.status).to eq('reserved')
+
+    post "/customer/orders/#{order.id}/cancellation-requests", params: { reason: 'Berubah pikiran lagi' }, headers: headers(customer), as: :json
+    cancellation_id = JSON.parse(response.body).dig('data', 'cancellation_request', 'id')
+    post "/admin/cancellation-requests/#{cancellation_id}/approve", headers: headers(admin)
+    expect(response).to have_http_status(:ok)
+    expect(redemption.reload.status).to eq('released')
   end
 
   it 'allows rejected cancellation to continue payment and prevents duplicate active requests' do
@@ -86,6 +113,7 @@ RSpec.describe 'M8 order, cancellation, and shipping API', type: :request do
     expect(order.reload.status).to eq('shipped')
     expect(order.shipment.reload.status).to eq('delivered')
     expect(order.shipment.tracking_number).to eq('RESI-M8-001')
+    expect(Notification.where(user: order.user, type: 'order_shipped').count).to eq(1)
   end
 
   it 'auto-completes only eligible shipped orders and is idempotent' do
@@ -97,6 +125,9 @@ RSpec.describe 'M8 order, cancellation, and shipping API', type: :request do
     expect(order.reload.status).to eq('completed')
     expect(order.completed_at).to be_present
     expect(AuditLog.where(action: 'order_completed', resource_id: order.id.to_s).count).to eq(1)
+    expect(Notification.where(user: order.user, type: 'order_completed').count).to eq(1)
+    OrderCompletionService.call(now: now)
+    expect(Notification.where(user: order.user, type: 'order_completed').count).to eq(1)
   end
 
   it 'rolls back cancellation when reservation data is inconsistent' do
@@ -140,6 +171,28 @@ RSpec.describe 'M8 order, cancellation, and shipping API', type: :request do
     expect(AuditLog.where(action: 'cancellation_approved', resource_id: cancellation.id.to_s)).to be_empty
   end
 
+  it 'rolls back cancellation approval, reservation release, and audit when notification insertion fails' do
+    customer = user
+    admin = user(role: 'admin')
+    order, product, = order_for(customer)
+    post "/customer/orders/#{order.id}/cancellation-requests", params: { reason: 'Notification rollback' }, headers: headers(customer), as: :json
+    cancellation = order.cancellation_requests.sole
+    failure = ActiveRecord::StatementInvalid.new('notification insert failed')
+    allow(Notification).to receive(:insert_all).and_raise(failure)
+
+    expect do
+      CancellationService.approve!(id: cancellation.id, admin:, request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.14', user_agent: 'RSpec'))
+    end.to raise_error(failure)
+
+    expect(cancellation.reload.status).to eq('pending')
+    expect(order.reload.status).to eq('awaiting_payment')
+    expect(order.payment.reload.status).to eq('pending')
+    expect(product.reload.reserved_stock).to eq(1)
+    expect(order.inventory_reservations.sole.status).to eq('reserved')
+    expect(AuditLog.where(action: 'cancellation_approved', resource_id: cancellation.id.to_s)).to be_empty
+    expect(Notification.where(user: customer)).to be_empty
+  end
+
   it 'rolls back shipment creation when the audit log cannot be created' do
     admin = user(role: 'admin')
     order, = order_for(user, payment_status: 'paid')
@@ -174,5 +227,29 @@ RSpec.describe 'M8 order, cancellation, and shipping API', type: :request do
     expect(order.reload.status).to eq('shipped')
     expect(order.completed_at).to be_nil
     expect(AuditLog.where(action: 'order_completed', resource_id: order.id.to_s)).to be_empty
+  end
+
+  it 'rolls back shipment and completion transitions when notification insertion fails' do
+    admin = user(role: 'admin')
+    order, = order_for(user, payment_status: 'paid')
+    shipment = ShipmentService.create!(order_id: order.id, admin:, request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.15', user_agent: 'RSpec'))
+    ShipmentService.pack!(id: shipment.id, admin:, request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.15', user_agent: 'RSpec'))
+    failure = ActiveRecord::StatementInvalid.new('notification insert failed')
+    allow(Notification).to receive(:insert_all).and_raise(failure)
+
+    expect do
+      ShipmentService.ship!(id: shipment.id, tracking_number: 'TRACK-NOTIF', admin:, request: instance_double(ActionDispatch::Request, remote_ip: '198.51.100.15', user_agent: 'RSpec'))
+    end.to raise_error(failure)
+    expect(shipment.reload.status).to eq('packed')
+    expect(order.reload.status).to eq('processing')
+    expect(AuditLog.where(action: 'shipment_shipped', resource_id: shipment.id.to_s)).to be_empty
+    expect(Notification.where(user: order.user)).to be_empty
+
+    shipment.update!(status: 'shipped', shipped_at: 8.days.ago)
+    order.update!(status: 'shipped', shipped_at: shipment.shipped_at)
+    expect { OrderCompletionService.call(now: Time.current) }.to raise_error(failure)
+    expect(order.reload.status).to eq('shipped')
+    expect(AuditLog.where(action: 'order_completed', resource_id: order.id.to_s)).to be_empty
+    expect(Notification.where(user: order.user)).to be_empty
   end
 end

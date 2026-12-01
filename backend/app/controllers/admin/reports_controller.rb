@@ -35,6 +35,14 @@ class Admin::ReportsController < ApplicationController
     render_error(:unprocessable_content, error.code, error.message, error.respond_to?(:details) ? error.details : {})
   end
 
+  def analytics
+    group_by = params.key?(:group_by) ? params[:group_by] : "day"
+    data = AnalyticsComparisonService.call(from: params[:from], to: params[:to], group_by:)
+    render json: { success: true, data: data, message: "Perbandingan laporan berhasil diambil." }
+  rescue ReportingPeriod::Error, AnalyticsComparisonService::Error => error
+    render_error(:unprocessable_content, error.code, error.message, error.respond_to?(:details) ? error.details : {})
+  end
+
   def inventory
     period = ReportingPeriod.new(from: params[:from], to: params[:to])
     data = InventoryReportService.call(period:, page: params[:page], per_page: params[:per_page])

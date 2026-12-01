@@ -92,35 +92,59 @@ RSpec.describe AuthRateLimiter do
     expect(counter.expires_at).to be > Time.current
   end
 
-  it 'does nothing when there are no expired counters' do
+  it 'preserves active counters while cleaning expired counters in a bounded batch' do
     active = AuthRateLimitCounter.create!(key: 'active-only-cleanup', count: 1, window_started_at: Time.current, expires_at: 1.minute.from_now)
+    expired_ids_before = AuthRateLimitCounter.where("expires_at <= ?", Time.current).pluck(:id)
+    candidate_ids = nil
 
-    expect(described_class.cleanup_expired!).to eq(0)
+    deleted_count = described_class.cleanup_expired!(before_delete: ->(ids) { candidate_ids = ids })
+
+    expect(candidate_ids.length).to be <= described_class::CLEANUP_BATCH_SIZE
+    expect(deleted_count).to eq(candidate_ids.length)
+    expect(AuthRateLimitCounter.where(id: candidate_ids)).to be_empty
+    expect(AuthRateLimitCounter.where(id: expired_ids_before - candidate_ids).count).to eq(expired_ids_before.length - candidate_ids.length)
     expect(active.reload).to be_present
   end
 
   it 'limits cleanup to a bounded batch' do
     stub_const('AuthRateLimiter::CLEANUP_BATCH_SIZE', 2)
-    3.times do |index|
-      AuthRateLimitCounter.create!(key: "expired-batch-#{index}", count: 1, window_started_at: 2.minutes.ago, expires_at: 1.minute.ago + index.seconds)
+    own_ids = 3.times.map do |index|
+      AuthRateLimitCounter.create!(key: "expired-batch-#{index}", count: 1, window_started_at: 2.minutes.ago, expires_at: 1.minute.ago + index.seconds).id
     end
+    active = AuthRateLimitCounter.create!(key: 'active-batch-counter', count: 1, window_started_at: Time.current, expires_at: 1.minute.from_now)
+    candidate_ids = nil
 
-    described_class.cleanup_expired!
+    deleted_count = described_class.cleanup_expired!(before_delete: ->(ids) { candidate_ids = ids })
 
-    expect(AuthRateLimitCounter.where("expires_at <= ?", Time.current).count).to eq(1)
+    expect(candidate_ids.length).to eq(2)
+    expect(deleted_count).to eq(candidate_ids.length)
+    expect(AuthRateLimitCounter.where(id: candidate_ids)).to be_empty
+    expect((own_ids - candidate_ids)).not_to be_empty
+    expect(AuthRateLimitCounter.where(id: own_ids - candidate_ids).count).to eq((own_ids - candidate_ids).length)
+    expect(active.reload).to be_present
   end
 
   it 'leaves expired counters beyond the batch available for the next cleanup' do
     stub_const('AuthRateLimiter::CLEANUP_BATCH_SIZE', 2)
-    3.times do |index|
-      AuthRateLimitCounter.create!(key: "expired-next-batch-#{index}", count: 1, window_started_at: 2.minutes.ago, expires_at: 1.minute.ago + index.seconds)
+    own_ids = 3.times.map do |index|
+      AuthRateLimitCounter.create!(key: "expired-next-batch-#{index}", count: 1, window_started_at: 2.minutes.ago, expires_at: 1.minute.ago + index.seconds).id
     end
+    first_candidates = nil
 
-    described_class.cleanup_expired!
-    expect(AuthRateLimitCounter.where("expires_at <= ?", Time.current).count).to eq(1)
+    first_deleted = described_class.cleanup_expired!(before_delete: ->(ids) { first_candidates = ids })
+    expect(first_candidates.length).to eq(2)
+    expect(first_deleted).to eq(first_candidates.length)
+    expect(AuthRateLimitCounter.where(id: first_candidates)).to be_empty
+    remaining_own_ids = own_ids - first_candidates
+    expect(remaining_own_ids).not_to be_empty
+    expect(AuthRateLimitCounter.where(id: remaining_own_ids).count).to eq(remaining_own_ids.length)
 
-    described_class.cleanup_expired!
-    expect(AuthRateLimitCounter.where("expires_at <= ?", Time.current).count).to eq(0)
+    second_candidates = nil
+    second_deleted = described_class.cleanup_expired!(before_delete: ->(ids) { second_candidates = ids })
+    expect(second_candidates.length).to be <= 2
+    expect(second_deleted).to eq(second_candidates.length)
+    expect(AuthRateLimitCounter.where(id: second_candidates)).to be_empty
+    expect(AuthRateLimitCounter.where(id: remaining_own_ids - second_candidates).count).to eq((remaining_own_ids - second_candidates).length)
   end
 
   it 'keeps a counter durable when it is reloaded from the database' do
